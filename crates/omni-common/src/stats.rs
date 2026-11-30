@@ -1,11 +1,12 @@
 // Persistent, provider-agnostic request/usage statistics.
 //
 // Durable counters (total/per-model/per-key request counts, total errors,
-// per-model token usage, last-request timestamp) live in a redb file the app
-// owns. Volatile, bounded series that only matter while the process is alive
-// (recent error messages, latency samples used to compute rolling averages)
-// live in an in-memory mutex-guarded buffer. `snapshot()` joins both into the
-// serializable shape the GET /stats endpoint serves.
+// per-model and per-key token usage, last-request timestamp) live in a redb
+// file the app owns. The gateway-key HMAC secret lives in that same file and
+// is never copied into a report. Volatile, bounded series that only matter
+// while the process is alive (recent error messages, latency samples used to compute
+// rolling averages) live in an in-memory mutex-guarded buffer. `snapshot()`
+// joins both into the serializable shape the GET /stats endpoint serves.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -24,8 +25,18 @@ const REQUESTS_BY_MODEL: TableDefinition<&str, u64> = TableDefinition::new("requ
 const TOTAL_ERRORS: TableDefinition<&str, u64> = TableDefinition::new("total_errors");
 const TOKENS_BY_MODEL: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens_by_model");
 const REQUESTS_BY_KEY: TableDefinition<&str, u64> = TableDefinition::new("requests_by_key");
+// Per-key generation tokens. Separate from model totals so historical model-only
+// rows are not attached to a key. Created on open; absent on older files.
+const TOKENS_BY_KEY: TableDefinition<&str, &[u8]> = TableDefinition::new("tokens_by_key");
+// Short display mask for an attribution id. The raw gateway key is never stored.
+const KEY_DISPLAY: TableDefinition<&str, &str> = TableDefinition::new("key_display");
+// One 32-byte HMAC secret for gateway-key ids. Created on first open and reused.
+// The secret is not a report field.
+const KEY_MAC_SECRET: TableDefinition<&str, &[u8]> = TableDefinition::new("key_mac_secret");
+const KEY_MAC_SECRET_ROW: &str = "v1";
 const LAST_REQUEST_AT: TableDefinition<&str, &str> = TableDefinition::new("last_request_at");
 const TOTAL_KEY: &str = "total";
+const GATEWAY_KEY_DOMAIN: &[u8] = b"omni-gateway-key-v1\0";
 
 // The recent-errors ring buffer is a debugging aid, not an audit log: it must
 // not grow without bound as the process serves traffic for days.
@@ -40,6 +51,16 @@ pub struct TokenUsage {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+}
+
+/// Stats identity for one authenticated gateway key.
+///
+/// `id` is the durable attribution id (HMAC-SHA256, stable for one stats database).
+/// `display` is the short mask operators already see. Neither field is the raw key.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyAttribution<'a> {
+    pub id: &'a str,
+    pub display: &'a str,
 }
 
 // Persisted per-model token tally. Serialized to bytes in TOKENS_BY_MODEL so a
@@ -75,8 +96,23 @@ pub struct StatsSnapshot {
     pub tokens_since_launch: u64,
     pub last_request_at: Option<String>,
     pub models: HashMap<String, ModelStats>,
+    /// Attribution id to request count. Values stay numbers.
     pub api_keys: HashMap<String, u64>,
+    /// Generation token totals for the same attribution ids as `api_keys`.
+    /// Missing token rows are reported as zeros. Historical model-only usage
+    /// is not copied into this map.
+    pub api_key_usage: HashMap<String, KeyUsageStats>,
     pub recent_errors: Vec<ErrorRecord>,
+}
+
+/// Per-key generation totals plus the short mask shown in the human report.
+#[derive(Serialize, Clone, Default)]
+pub struct KeyUsageStats {
+    pub display: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -123,6 +159,9 @@ struct Volatile {
 
 pub struct Stats {
     db: Database,
+    /// HMAC key for gateway attribution. Stays in memory and in the stats file.
+    /// Never copy it into a report, a log line, or an error.
+    key_mac_secret: [u8; 32],
     volatile: Mutex<Volatile>,
     active: AtomicU64,
     start: Instant,
@@ -134,27 +173,44 @@ pub struct Stats {
 impl Stats {
     /// Open (creating if absent) the stats database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
-        let db = Database::create(path)?;
+        let path = path.as_ref();
+        let db = open_stats_db(path)?;
         // Create the tables up front so reads in snapshot() before any write
         // succeed instead of erroring on a missing table.
         let wtx = db.begin_write()?;
-        {
+        let key_mac_secret = {
             wtx.open_table(TOTAL_REQUESTS)?;
             wtx.open_table(REQUESTS_BY_MODEL)?;
             wtx.open_table(REQUESTS_BY_KEY)?;
             wtx.open_table(TOKENS_BY_MODEL)?;
+            wtx.open_table(TOKENS_BY_KEY)?;
+            wtx.open_table(KEY_DISPLAY)?;
             wtx.open_table(TOTAL_ERRORS)?;
             wtx.open_table(LAST_REQUEST_AT)?;
-        }
+            load_or_create_key_mac_secret(&wtx)?
+        };
         wtx.commit()?;
         Ok(Stats {
             db,
+            key_mac_secret,
             volatile: Mutex::new(Volatile::default()),
             active: AtomicU64::new(0),
             start: Instant::now(),
             requests_since_launch: AtomicU64::new(0),
             tokens_since_launch: AtomicU64::new(0),
         })
+    }
+
+    /// HMAC-SHA256 of the domain-separated raw gateway key.
+    ///
+    /// The HMAC key is the secret stored in this stats database. A later open of
+    /// the same file returns the same id. The raw key is not logged.
+    pub fn gateway_key_id(&self, raw_key: &str) -> String {
+        let mac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key_mac_secret);
+        let mut message = Vec::with_capacity(GATEWAY_KEY_DOMAIN.len() + raw_key.len());
+        message.extend_from_slice(GATEWAY_KEY_DOMAIN);
+        message.extend_from_slice(raw_key.as_bytes());
+        encode_hex(ring::hmac::sign(&mac_key, &message).as_ref())
     }
 
     /// Process-scoped totals since this process launched (not durable, not clearable).
@@ -167,23 +223,30 @@ impl Stats {
     }
 
     /// Record an inbound request: bumps the global counter, the per-model and
-    /// per-key counters, and stamps the last-request time. Per-key attribution
-    /// is what lets the dashboard show which API key drives load.
-    pub fn record_request(&self, model: &str, key: Option<&str>) {
+    /// per-key counters, and stamps the last-request time. `key` is set only
+    /// for an authenticated gateway key. Unauthenticated and historical
+    /// model-only calls pass `None` and stay out of the per-key tables.
+    pub fn record_request(&self, model: &str, key: Option<KeyAttribution<'_>>) {
         self.requests_since_launch.fetch_add(1, Ordering::Relaxed);
         if let Err(e) = self.record_request_inner(model, key) {
             tracing::warn!("stats: record_request failed: {e}");
         }
     }
 
-    fn record_request_inner(&self, model: &str, key: Option<&str>) -> Result<(), AppError> {
+    fn record_request_inner(
+        &self,
+        model: &str,
+        key: Option<KeyAttribution<'_>>,
+    ) -> Result<(), AppError> {
         let now = Utc::now().to_rfc3339();
         let wtx = self.db.begin_write().map_err(db_err)?;
         {
             increment(&wtx, TOTAL_REQUESTS, TOTAL_KEY, 1)?;
             increment(&wtx, REQUESTS_BY_MODEL, model, 1)?;
             if let Some(k) = key {
-                increment(&wtx, REQUESTS_BY_KEY, k, 1)?;
+                increment(&wtx, REQUESTS_BY_KEY, k.id, 1)?;
+                let mut labels = wtx.open_table(KEY_DISPLAY).map_err(db_err)?;
+                labels.insert(k.id, k.display).map_err(db_err)?;
             }
             let mut t = wtx.open_table(LAST_REQUEST_AT).map_err(db_err)?;
             t.insert(TOTAL_KEY, now.as_str()).map_err(db_err)?;
@@ -192,16 +255,24 @@ impl Stats {
         Ok(())
     }
 
-    /// Record a completed response: accumulates token usage for the model and
-    /// feeds the rolling latency window (ttft + total duration).
-    pub fn record_response(&self, model: &str, usage: TokenUsage, ttft: Option<f64>, dur: f64) {
+    /// Record a completed response: accumulates token usage for the model and,
+    /// when `key` is set, for that gateway key. Also feeds the rolling latency
+    /// window (ttft + total duration).
+    pub fn record_response(
+        &self,
+        model: &str,
+        usage: TokenUsage,
+        ttft: Option<f64>,
+        dur: f64,
+        key: Option<KeyAttribution<'_>>,
+    ) {
         let tok = usage
             .input_tokens
             .saturating_add(usage.output_tokens)
             .saturating_add(usage.cache_read_input_tokens)
             .saturating_add(usage.cache_creation_input_tokens);
         self.tokens_since_launch.fetch_add(tok, Ordering::Relaxed);
-        if let Err(e) = self.record_response_inner(model, usage) {
+        if let Err(e) = self.record_response_inner(model, usage, key) {
             tracing::warn!("stats: record_response failed: {e}");
         }
         // Latency samples are volatile; never let a poisoned lock take down the
@@ -215,22 +286,20 @@ impl Stats {
         }
     }
 
-    fn record_response_inner(&self, model: &str, usage: TokenUsage) -> Result<(), AppError> {
+    fn record_response_inner(
+        &self,
+        model: &str,
+        usage: TokenUsage,
+        key: Option<KeyAttribution<'_>>,
+    ) -> Result<(), AppError> {
         let wtx = self.db.begin_write().map_err(db_err)?;
         {
-            let mut t = wtx.open_table(TOKENS_BY_MODEL).map_err(db_err)?;
-            let mut stats: TokenStats = match t.get(model).map_err(db_err)? {
-                Some(bytes) => serde_json::from_slice(bytes.value())
-                    .map_err(|e| AppError::ServerError(format!("stats decode: {e}")))?,
-                None => TokenStats::default(),
-            };
-            stats.input_tokens += usage.input_tokens;
-            stats.output_tokens += usage.output_tokens;
-            stats.cache_read_input_tokens += usage.cache_read_input_tokens;
-            stats.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-            let encoded = serde_json::to_vec(&stats)
-                .map_err(|e| AppError::ServerError(format!("stats encode: {e}")))?;
-            t.insert(model, encoded.as_slice()).map_err(db_err)?;
+            add_token_row(&wtx, TOKENS_BY_MODEL, model, usage)?;
+            if let Some(k) = key {
+                add_token_row(&wtx, TOKENS_BY_KEY, k.id, usage)?;
+                let mut labels = wtx.open_table(KEY_DISPLAY).map_err(db_err)?;
+                labels.insert(k.id, k.display).map_err(db_err)?;
+            }
         }
         wtx.commit().map_err(db_err)?;
         Ok(())
@@ -288,6 +357,26 @@ impl Stats {
             for row in t.iter().map_err(db_err)? {
                 let (k, v) = row.map_err(db_err)?;
                 api_keys.insert(k.value().to_string(), v.value());
+            }
+        }
+
+        let mut key_labels: HashMap<String, String> = HashMap::new();
+        {
+            let t = rtx.open_table(KEY_DISPLAY).map_err(db_err)?;
+            for row in t.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                key_labels.insert(k.value().to_string(), v.value().to_string());
+            }
+        }
+
+        let mut tokens_by_key: HashMap<String, TokenStats> = HashMap::new();
+        {
+            let t = rtx.open_table(TOKENS_BY_KEY).map_err(db_err)?;
+            for row in t.iter().map_err(db_err)? {
+                let (k, v) = row.map_err(db_err)?;
+                let ts: TokenStats = serde_json::from_slice(v.value())
+                    .map_err(|e| AppError::ServerError(format!("stats decode: {e}")))?;
+                tokens_by_key.insert(k.value().to_string(), ts);
             }
         }
 
@@ -359,6 +448,7 @@ impl Stats {
             );
         }
 
+        let api_key_usage = key_usage_map(&api_keys, &key_labels, &tokens_by_key);
         let (requests_since_launch, tokens_since_launch) = self.since_launch_totals();
         Ok(StatsSnapshot {
             uptime_seconds: self.start.elapsed().as_secs(),
@@ -374,6 +464,7 @@ impl Stats {
             last_request_at,
             models,
             api_keys,
+            api_key_usage,
             recent_errors,
         })
     }
@@ -394,6 +485,7 @@ impl Stats {
             last_request_at: None,
             models: HashMap::new(),
             api_keys: HashMap::new(),
+            api_key_usage: HashMap::new(),
             recent_errors: Vec::new(),
         }
     }
@@ -543,15 +635,57 @@ impl StatsSnapshot {
             out.push('\n');
         }
 
-        // 5. Who is calling
-        if !self.api_keys.is_empty() {
+        // 5. Who is calling. The short mask stays visible. The attribution id
+        // distinguishes keys that share a mask. Token lines are generation
+        // totals only (count_tokens estimates are not included).
+        if !self.api_keys.is_empty() || !self.api_key_usage.is_empty() {
             out.push_str("API keys\n");
             out.push_str("--------\n");
-            let mut keys: Vec<(&String, u64)> =
-                self.api_keys.iter().map(|(k, v)| (k, *v)).collect();
-            keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            for (key, count) in keys {
-                out.push_str(&format!("  {} - {} requests\n", key, format_commas(count)));
+            let mut ids: Vec<&String> = self.api_keys.keys().collect();
+            for id in self.api_key_usage.keys() {
+                if !self.api_keys.contains_key(id) {
+                    ids.push(id);
+                }
+            }
+            ids.sort_by(|a, b| {
+                let ca = self.api_keys.get(*a).copied().unwrap_or(0);
+                let cb = self.api_keys.get(*b).copied().unwrap_or(0);
+                cb.cmp(&ca).then_with(|| a.cmp(b))
+            });
+            for id in ids {
+                let count = self.api_keys.get(id).copied().unwrap_or(0);
+                let usage = self.api_key_usage.get(id);
+                let display = usage
+                    .map(|row| row.display.as_str())
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(id.as_str());
+                let input = usage.map(|row| row.input_tokens).unwrap_or(0);
+                let output = usage.map(|row| row.output_tokens).unwrap_or(0);
+                let cache_read = usage.map(|row| row.cache_read_input_tokens).unwrap_or(0);
+                let cache_create = usage
+                    .map(|row| row.cache_creation_input_tokens)
+                    .unwrap_or(0);
+                if display == id.as_str() {
+                    out.push_str(&format!(
+                        "  {display} - {} requests\n",
+                        format_commas(count)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  {display}  {id} - {} requests\n",
+                        format_commas(count)
+                    ));
+                }
+                out.push_str(&format!(
+                    "    Tokens:       in={}  out={}\n",
+                    format_commas(input),
+                    format_commas(output)
+                ));
+                out.push_str(&format!(
+                    "    Cache:        read={}  create={}\n",
+                    format_commas(cache_read),
+                    format_commas(cache_create)
+                ));
             }
             out.push('\n');
         }
@@ -615,6 +749,65 @@ fn db_err(e: impl std::fmt::Display) -> AppError {
     AppError::ServerError(format!("stats db: {e}"))
 }
 
+/// Open the stats database. A new file is created mode 0600, which umask cannot
+/// widen. An existing database is fchmod'd on the same descriptor only after
+/// redb accepts it, so a path that is not a database keeps its mode.
+fn open_stats_db(path: &Path) -> Result<Database, Box<dyn std::error::Error>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    let mode_fd = file.try_clone()?;
+    let db = Database::builder().create_file(file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        mode_fd.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(db)
+}
+
+/// Read the HMAC secret, or create one random 32-byte secret on first open.
+/// A row of the wrong length fails the open. This does not replace it, and the
+/// error text does not include the stored bytes.
+fn load_or_create_key_mac_secret(
+    wtx: &redb::WriteTransaction,
+) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    use ring::rand::SecureRandom;
+
+    let mut table = wtx.open_table(KEY_MAC_SECRET)?;
+    if let Some(existing) = table.get(KEY_MAC_SECRET_ROW)? {
+        let bytes = existing.value();
+        if bytes.len() != 32 {
+            return Err("stats: gateway key secret has the wrong length".into());
+        }
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(bytes);
+        return Ok(secret);
+    }
+    let mut secret = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut secret).map_err(
+        |_| -> Box<dyn std::error::Error> { "stats: gateway key secret generation failed".into() },
+    )?;
+    table.insert(KEY_MAC_SECRET_ROW, secret.as_slice())?;
+    Ok(secret)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 // Read-modify-write a single u64 counter row by `delta` inside an open write tx.
 fn increment(
     wtx: &redb::WriteTransaction,
@@ -625,6 +818,55 @@ fn increment(
     let mut t = wtx.open_table(table).map_err(db_err)?;
     let current = t.get(key).map_err(db_err)?.map(|v| v.value()).unwrap_or(0);
     t.insert(key, current + delta).map_err(db_err)?;
+    Ok(())
+}
+
+fn key_usage_map(
+    api_keys: &HashMap<String, u64>,
+    labels: &HashMap<String, String>,
+    tokens_by_key: &HashMap<String, TokenStats>,
+) -> HashMap<String, KeyUsageStats> {
+    let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    ids.extend(api_keys.keys().cloned());
+    ids.extend(labels.keys().cloned());
+    ids.extend(tokens_by_key.keys().cloned());
+    let mut out = HashMap::new();
+    for id in ids {
+        let toks = tokens_by_key.get(&id).cloned().unwrap_or_default();
+        let display = labels.get(&id).cloned().unwrap_or_else(|| id.clone());
+        out.insert(
+            id,
+            KeyUsageStats {
+                display,
+                input_tokens: toks.input_tokens,
+                output_tokens: toks.output_tokens,
+                cache_read_input_tokens: toks.cache_read_input_tokens,
+                cache_creation_input_tokens: toks.cache_creation_input_tokens,
+            },
+        );
+    }
+    out
+}
+
+fn add_token_row(
+    wtx: &redb::WriteTransaction,
+    table: TableDefinition<&str, &[u8]>,
+    key: &str,
+    usage: TokenUsage,
+) -> Result<(), AppError> {
+    let mut t = wtx.open_table(table).map_err(db_err)?;
+    let mut stats: TokenStats = match t.get(key).map_err(db_err)? {
+        Some(bytes) => serde_json::from_slice(bytes.value())
+            .map_err(|e| AppError::ServerError(format!("stats decode: {e}")))?,
+        None => TokenStats::default(),
+    };
+    stats.input_tokens += usage.input_tokens;
+    stats.output_tokens += usage.output_tokens;
+    stats.cache_read_input_tokens += usage.cache_read_input_tokens;
+    stats.cache_creation_input_tokens += usage.cache_creation_input_tokens;
+    let encoded = serde_json::to_vec(&stats)
+        .map_err(|e| AppError::ServerError(format!("stats encode: {e}")))?;
+    t.insert(key, encoded.as_slice()).map_err(db_err)?;
     Ok(())
 }
 
@@ -685,6 +927,10 @@ mod tests {
         }
     }
 
+    fn attr(id: &str) -> KeyAttribution<'_> {
+        KeyAttribution { id, display: id }
+    }
+
     #[test]
     fn token_usage_defaults_and_fields() {
         let u = TokenUsage::default();
@@ -708,8 +954,8 @@ mod tests {
         let stats = Stats::open(&path).expect("open temp stats db");
 
         // Two requests, same model, two distinct keys.
-        stats.record_request("m", Some("keyA"));
-        stats.record_request("m", Some("keyB"));
+        stats.record_request("m", Some(attr("keyA")));
+        stats.record_request("m", Some(attr("keyB")));
         stats.record_response(
             "m",
             TokenUsage {
@@ -720,6 +966,7 @@ mod tests {
             },
             Some(120.0),
             300.0,
+            None,
         );
         stats.record_error("m", "rate limit");
 
@@ -773,6 +1020,7 @@ mod tests {
             },
             None,
             10.0,
+            None,
         );
         stats.record_response(
             "m",
@@ -783,6 +1031,7 @@ mod tests {
             },
             None,
             20.0,
+            None,
         );
 
         let snap = stats.snapshot();
@@ -825,8 +1074,8 @@ mod tests {
         let _cleanup = TempDb(path.clone());
         {
             let stats = Stats::open(&path).expect("open");
-            stats.record_request("m", Some("k"));
-            stats.record_request("m", Some("k"));
+            stats.record_request("m", Some(attr("k")));
+            stats.record_request("m", Some(attr("k")));
         } // db dropped/closed here
 
         let reopened = Stats::open(&path).expect("reopen");
@@ -845,8 +1094,8 @@ mod tests {
         let _cleanup = TempDb(path.clone());
         let stats = Stats::open(&path).expect("open");
 
-        stats.record_response("m", TokenUsage::default(), Some(100.0), 200.0);
-        stats.record_response("m", TokenUsage::default(), Some(300.0), 400.0);
+        stats.record_response("m", TokenUsage::default(), Some(100.0), 200.0, None);
+        stats.record_response("m", TokenUsage::default(), Some(300.0), 400.0, None);
 
         let snap = stats.snapshot();
         assert_eq!(snap.models["m"].avg_ttft_ms, 200.0);
@@ -864,7 +1113,7 @@ mod tests {
         let path = temp_db_path();
         let _cleanup = TempDb(path.clone());
         let stats = Stats::open(&path).expect("open");
-        stats.record_request("m", Some("k1"));
+        stats.record_request("m", Some(attr("k1")));
         stats.record_response(
             "m",
             TokenUsage {
@@ -875,6 +1124,7 @@ mod tests {
             },
             Some(50.0),
             100.0,
+            None,
         );
         let text = stats.format_human(Some("9.9.9"));
         assert!(text.contains("Omni LLM Provider Stats (v9.9.9)"), "{text}");
@@ -935,6 +1185,7 @@ mod tests {
             },
             None,
             1.0,
+            None,
         );
         let text = stats.format_human(None);
         assert!(
@@ -974,6 +1225,7 @@ mod tests {
                 },
                 None,
                 10.0,
+                None,
             );
             assert_eq!(stats.since_launch_totals(), (1, 5));
         }

@@ -86,11 +86,12 @@ use uuid::Uuid;
 #[cfg(test)]
 use omni_common::to_canonical;
 use omni_common::{
-    ActiveRequestGuard, ApiKeyId, AppError, ChatCompletionRequest, ConversationLog, Stats,
-    TokenUsage, accumulate_anthropic_stream_usage, anthropic_to_canonical, canonical_to_anthropic,
-    from_canonical, is_allowed_chat_finish_reason, is_anthropic_content_delta,
-    parse_anthropic_object_no_dup_keys, peek_model_string, sse_from_canonical_stream_anthropic,
-    to_canonical_with_headers, token_usage_from_anthropic_response,
+    ActiveRequestGuard, ApiKeyId, AppError, ChatCompletionRequest, ConversationLog, KeyAttribution,
+    Stats, TokenUsage, accumulate_anthropic_stream_usage, anthropic_to_canonical,
+    canonical_to_anthropic, from_canonical, is_allowed_chat_finish_reason,
+    is_anthropic_content_delta, parse_anthropic_object_no_dup_keys, peek_model_string,
+    sse_from_canonical_stream_anthropic, to_canonical_with_headers,
+    token_usage_from_anthropic_response,
 };
 use omni_core::{
     AnthropicNativeSurface, BootstrappedProvider, CanonicalResponse, CanonicalStream,
@@ -442,6 +443,8 @@ struct AuthConfig {
     valid_keys: Arc<HashSet<String>>,
     strict_cloud_fidelity: bool,
     anthropic_auth_scheme: AnthropicAuthScheme,
+    /// Present only when the stats database opened. Attribution uses its secret.
+    stats: Option<Arc<Stats>>,
 }
 
 /// Per-request correlation id (full UUID), generated once in `request_span_layer`
@@ -453,6 +456,18 @@ struct AuthConfig {
 /// log's `request` always match (on the short form).
 #[derive(Clone)]
 struct RequestId(String);
+
+/// One-way stats identity for the authenticated gateway key.
+///
+/// `id` is HMAC-SHA256 of the domain-separated raw key. The HMAC key stays in
+/// the stats database. Session ids keep using [`ApiKeyId`] (the short display
+/// mask). This value is not the raw key. When the stats database is unavailable
+/// this extension is absent, and no id is invented.
+#[derive(Clone, Debug)]
+struct GatewayKeyAttribution {
+    id: String,
+    display: String,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -575,6 +590,7 @@ fn build_router(state: Arc<AppState>, auth_keys: Arc<HashSet<String>>) -> Router
         valid_keys: auth_keys,
         strict_cloud_fidelity: state.strict_cloud_fidelity,
         anthropic_auth_scheme: state.anthropic_auth_scheme,
+        stats: state.stats.clone(),
     };
     Router::new()
         .route("/health", get(health_handler))
@@ -646,7 +662,7 @@ async fn omni_auth_layer(
         };
         return match key {
             Some(key) if auth.valid_keys.contains(&key) => {
-                req.extensions_mut().insert(ApiKeyId(auth_key_id(&key)));
+                insert_gateway_key(&mut req, &key, auth.stats.as_deref());
                 next.run(req).await
             }
             Some(_) => anthropic_error_response(AppError::Unauthorized("Invalid API key".into())),
@@ -682,7 +698,7 @@ async fn omni_auth_layer(
 
     match key {
         Some(key) if auth.valid_keys.contains(&key) => {
-            req.extensions_mut().insert(ApiKeyId(auth_key_id(&key)));
+            insert_gateway_key(&mut req, &key, auth.stats.as_deref());
             next.run(req).await
         }
         Some(_) if is_anthropic => {
@@ -758,6 +774,27 @@ fn auth_key_id(key: &str) -> String {
     let prefix: String = chars.iter().take(4).collect();
     let suffix: String = chars.iter().rev().take(4).rev().collect();
     format!("{}...{}", prefix, suffix)
+}
+
+/// Store the session mask and, when the stats database is open, the HMAC id.
+/// Does not log the key. Does not invent an id when `stats` is absent.
+fn insert_gateway_key(req: &mut Request<Body>, raw_key: &str, stats: Option<&Stats>) {
+    let display = auth_key_id(raw_key);
+    req.extensions_mut().insert(ApiKeyId(display.clone()));
+    let Some(stats) = stats else {
+        return;
+    };
+    req.extensions_mut().insert(GatewayKeyAttribution {
+        id: stats.gateway_key_id(raw_key),
+        display,
+    });
+}
+
+fn attribution_of(key: &Option<GatewayKeyAttribution>) -> Option<KeyAttribution<'_>> {
+    key.as_ref().map(|key| KeyAttribution {
+        id: key.id.as_str(),
+        display: key.display.as_str(),
+    })
 }
 
 fn default_stats_db_path() -> PathBuf {
@@ -1361,11 +1398,20 @@ async fn chat_completions_handler(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<Extension<GatewayKeyAttribution>>,
     request_id: Extension<RequestId>,
     body: Json<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, AppError> {
     finish_with_dropped_output_cap("/v1/chat/completions", async move {
-        chat_completions_inner(state, headers, api_key, request_id, body).await
+        chat_completions_inner(
+            state,
+            headers,
+            api_key,
+            key_attr.map(|key| key.0),
+            request_id,
+            body,
+        )
+        .await
     })
     .await
 }
@@ -1374,6 +1420,7 @@ async fn chat_completions_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<GatewayKeyAttribution>,
     Extension(RequestId(request_id)): Extension<RequestId>,
     Json(body): Json<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, AppError> {
@@ -1430,7 +1477,7 @@ async fn chat_completions_inner(
         .map_err(|e| record_bad_request(&state, &stats_key, e))?;
 
     if let Some(stats) = &state.stats {
-        stats.record_request(&stats_key, None);
+        stats.record_request(&stats_key, attribution_of(&key_attr));
     }
 
     let chat_id = format!("chatcmpl-{request_id}");
@@ -1476,6 +1523,7 @@ async fn chat_completions_inner(
             short_request_id.clone(),
             "Chat Completions stream",
             Some(requested_model.clone()),
+            key_attr.clone(),
         );
         // Echo the resolved canonical provider model, not shorthand aliases.
         let sse = omni_common::sse_from_canonical_stream(stream, stripped_model, chat_id, created);
@@ -1527,7 +1575,13 @@ async fn chat_completions_inner(
     }
 
     if let Some(stats) = &state.stats {
-        record_response_stats(stats, &stats_key, &canon_resp, started);
+        record_response_stats(
+            stats,
+            &stats_key,
+            &canon_resp,
+            started,
+            attribution_of(&key_attr),
+        );
         log_nonstream_response_complete(
             &stats_key,
             &canon_resp,
@@ -1618,6 +1672,7 @@ fn record_response_stats(
     model: &str,
     canon_resp: &CanonicalResponse,
     started: Instant,
+    key: Option<KeyAttribution<'_>>,
 ) {
     let usage = TokenUsage {
         input_tokens: canon_resp.usage.input_tokens,
@@ -1626,7 +1681,7 @@ fn record_response_stats(
         cache_creation_input_tokens: canon_resp.usage.cache_creation,
     };
     let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
-    stats.record_response(model, usage, None, dur_ms);
+    stats.record_response(model, usage, None, dur_ms, key);
 }
 
 /// Twin complete line for non-stream success next to `record_response_stats`.
@@ -1701,6 +1756,7 @@ fn wrap_stream_for_stats(
     request_id: String,
     label: &'static str,
     requested_model: Option<String>,
+    key_attr: Option<GatewayKeyAttribution>,
 ) -> CanonicalStream {
     // Capture the request span so operational logs emitted while polling the
     // provider stream (including provider-side warn!/error! mid-stream) keep the
@@ -1781,6 +1837,7 @@ fn wrap_stream_for_stats(
                             usage,
                             None,
                             dur_ms,
+                            attribution_of(&key_attr),
                         );
                         let (in_tok, out_tok) = if usage_observed {
                             (Some(usage.input_tokens), Some(usage.output_tokens))
@@ -1959,10 +2016,19 @@ async fn anthropic_messages_handler(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<Extension<GatewayKeyAttribution>>,
     request: Request<Body>,
 ) -> Response {
     finish_anthropic_response("/v1/messages", async move {
-        match anthropic_messages_inner(state.0, headers, api_key, request).await {
+        match anthropic_messages_inner(
+            state.0,
+            headers,
+            api_key,
+            key_attr.map(|key| key.0),
+            request,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => anthropic_error_response(error),
         }
@@ -1974,6 +2040,7 @@ async fn anthropic_messages_inner(
     state: Arc<AppState>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<GatewayKeyAttribution>,
     request: Request<Body>,
 ) -> Result<Response, AppError> {
     let request_id = request_id_from(&request);
@@ -2021,6 +2088,7 @@ async fn anthropic_messages_inner(
         anthropic_messages_via_native(
             state,
             api_key,
+            key_attr,
             raw_bytes,
             &prov_key,
             requested_model,
@@ -2033,6 +2101,7 @@ async fn anthropic_messages_inner(
         anthropic_messages_translated(
             state,
             api_key,
+            key_attr,
             &raw_bytes,
             &prov_key,
             requested_model,
@@ -2049,7 +2118,8 @@ async fn anthropic_messages_inner(
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_messages_via_native(
     state: Arc<AppState>,
-    api_key: Option<Extension<ApiKeyId>>,
+    _api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<GatewayKeyAttribution>,
     raw_bytes: Vec<u8>,
     prov_key: &str,
     requested_model: String,
@@ -2104,7 +2174,7 @@ async fn anthropic_messages_via_native(
 
     let stats_key = stats_model_key(prov_key, &prepared.model_canonical);
     if let Some(stats) = &state.stats {
-        stats.record_request(&stats_key, api_key.as_ref().map(|key| key.0.0.as_str()));
+        stats.record_request(&stats_key, attribution_of(&key_attr));
     }
 
     log_json(
@@ -2154,6 +2224,7 @@ async fn anthropic_messages_via_native(
             session_id,
             short_request_id,
             Some(prepared.requested_model.clone()),
+            key_attr.clone(),
         ));
     }
 
@@ -2182,7 +2253,7 @@ async fn anthropic_messages_via_native(
     let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
     let usage = token_usage_from_anthropic_response(&value);
     if let Some(stats) = &state.stats {
-        stats.record_response(&stats_key, usage, None, dur_ms);
+        stats.record_response(&stats_key, usage, None, dur_ms, attribution_of(&key_attr));
         let stop_plain = value
             .get("stop_reason")
             .and_then(|v| v.as_str())
@@ -2226,7 +2297,8 @@ async fn anthropic_messages_via_native(
 #[allow(clippy::too_many_arguments)]
 async fn anthropic_messages_translated(
     state: Arc<AppState>,
-    api_key: Option<Extension<ApiKeyId>>,
+    _api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<GatewayKeyAttribution>,
     raw_bytes: &[u8],
     prov_key: &str,
     requested_model: String,
@@ -2257,7 +2329,7 @@ async fn anthropic_messages_translated(
 
     let stats_key = stats_model_key(prov_key, &stripped_model);
     if let Some(stats) = &state.stats {
-        stats.record_request(&stats_key, api_key.as_ref().map(|key| key.0.0.as_str()));
+        stats.record_request(&stats_key, attribution_of(&key_attr));
     }
 
     let message_id = format!("msg_{short_request_id}");
@@ -2300,6 +2372,7 @@ async fn anthropic_messages_translated(
             short_request_id.clone(),
             "Anthropic Messages translated stream",
             Some(requested_model.clone()),
+            key_attr.clone(),
         );
         let sse = sse_from_canonical_stream_anthropic(stream, stripped_model, message_id);
         let mut response = sse.into_response();
@@ -2331,7 +2404,13 @@ async fn anthropic_messages_translated(
     })?;
 
     if let Some(stats) = &state.stats {
-        record_response_stats(stats, &stats_key, &canon_resp, started);
+        record_response_stats(
+            stats,
+            &stats_key,
+            &canon_resp,
+            started,
+            attribution_of(&key_attr),
+        );
         log_nonstream_response_complete(
             &stats_key,
             &canon_resp,
@@ -2360,10 +2439,19 @@ async fn anthropic_count_tokens_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<Extension<GatewayKeyAttribution>>,
     request: Request<Body>,
 ) -> Response {
     finish_anthropic_response("/v1/messages/count_tokens", async move {
-        match anthropic_count_tokens_inner(state, headers, api_key, request).await {
+        match anthropic_count_tokens_inner(
+            state,
+            headers,
+            api_key,
+            key_attr.map(|key| key.0),
+            request,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => anthropic_error_response(error),
         }
@@ -2375,6 +2463,7 @@ async fn anthropic_count_tokens_inner(
     state: Arc<AppState>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<GatewayKeyAttribution>,
     request: Request<Body>,
 ) -> Result<Response, AppError> {
     let request_id = request_id_from(&request);
@@ -2438,7 +2527,8 @@ async fn anthropic_count_tokens_inner(
         .map_err(map_anthropic_prepare_err)?;
     let stats_key = stats_model_key(&prov_key, &prepared.model_canonical);
     if let Some(stats) = &state.stats {
-        stats.record_request(&stats_key, api_key.as_ref().map(|key| key.0.0.as_str()));
+        // Request only. The count_tokens estimate is not generation usage.
+        stats.record_request(&stats_key, attribution_of(&key_attr));
     }
     log_json(
         &state,
@@ -2538,6 +2628,7 @@ fn anthropic_sse_response(
     session_id: String,
     request_id: String,
     requested_model: Option<String>,
+    key_attr: Option<GatewayKeyAttribution>,
 ) -> Response {
     let response_request_id = request_id.clone();
     // Keep the request span active across the SSE stream so provider-side logs
@@ -2739,6 +2830,7 @@ fn anthropic_sse_response(
                     usage,
                     ttft_ms,
                     dur_ms,
+                    attribution_of(&key_attr),
                 );
 
                 // Success twin only at AS5 (end-of-pump finalize), with record_*.
@@ -2869,11 +2961,20 @@ async fn responses_handler(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<Extension<GatewayKeyAttribution>>,
     request_id: Extension<RequestId>,
     body: Json<omni_common::ResponsesRequest>,
 ) -> Result<axum::response::Response, AppError> {
     finish_with_dropped_output_cap("/v1/responses", async move {
-        responses_inner(state, headers, api_key, request_id, body).await
+        responses_inner(
+            state,
+            headers,
+            api_key,
+            key_attr.map(|key| key.0),
+            request_id,
+            body,
+        )
+        .await
     })
     .await
 }
@@ -2882,6 +2983,7 @@ async fn responses_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     api_key: Option<Extension<ApiKeyId>>,
+    key_attr: Option<GatewayKeyAttribution>,
     Extension(RequestId(request_id)): Extension<RequestId>,
     Json(body): Json<omni_common::ResponsesRequest>,
 ) -> Result<axum::response::Response, AppError> {
@@ -2921,7 +3023,7 @@ async fn responses_inner(
         .map_err(|e| record_bad_request(&state, &stats_key, e))?;
 
     if let Some(stats) = &state.stats {
-        stats.record_request(&stats_key, None);
+        stats.record_request(&stats_key, attribution_of(&key_attr));
     }
 
     let response_id = format!("resp_{request_id}");
@@ -2963,6 +3065,7 @@ async fn responses_inner(
             short_request_id.clone(),
             "Responses stream",
             Some(requested_model.clone()),
+            key_attr.clone(),
         );
         // Echo the resolved canonical provider model, not shorthand aliases.
         let sse = omni_common::sse_from_canonical_stream_responses(
@@ -2994,7 +3097,13 @@ async fn responses_inner(
         map_provider_err(e)
     })?;
     if let Some(stats) = &state.stats {
-        record_response_stats(stats, &stats_key, &canon_resp, started);
+        record_response_stats(
+            stats,
+            &stats_key,
+            &canon_resp,
+            started,
+            attribution_of(&key_attr),
+        );
         log_nonstream_response_complete(
             &stats_key,
             &canon_resp,
@@ -4419,6 +4528,7 @@ requires_openai_auth = false
             State(state),
             HeaderMap::new(),
             None,
+            None,
             test_request_id(),
             Json(req),
         )
@@ -4432,7 +4542,15 @@ requires_openai_auth = false
     ) -> Result<axum::response::Response, AppError> {
         let mut headers = HeaderMap::new();
         headers.insert("x-session-id", session_id.parse().unwrap());
-        chat_completions_handler(State(state), headers, None, test_request_id(), Json(req)).await
+        chat_completions_handler(
+            State(state),
+            headers,
+            None,
+            None,
+            test_request_id(),
+            Json(req),
+        )
+        .await
     }
 
     async fn call_responses_handler(
@@ -4442,6 +4560,7 @@ requires_openai_auth = false
         responses_handler(
             State(state),
             HeaderMap::new(),
+            None,
             None,
             test_request_id(),
             Json(req),
@@ -4456,6 +4575,7 @@ requires_openai_auth = false
         anthropic_messages_handler(
             State(state),
             HeaderMap::new(),
+            None,
             None,
             Request::builder()
                 .uri("/v1/messages")
@@ -4472,6 +4592,7 @@ requires_openai_auth = false
         anthropic_count_tokens_handler(
             State(state),
             HeaderMap::new(),
+            None,
             None,
             Request::builder()
                 .uri("/v1/messages/count_tokens")
@@ -7071,6 +7192,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             "sess".into(),
             "req".into(),
             None,
+            None,
         );
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -7140,6 +7262,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             "sess".into(),
             "req".into(),
             None,
+            None,
         );
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -7203,6 +7326,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             "claude:claude-sonnet-4-6".into(),
             "sess".into(),
             "req".into(),
+            None,
             None,
         );
         assert_eq!(resp.status(), StatusCode::OK);
@@ -8101,6 +8225,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             "sess".into(),
             "req".into(),
             None,
+            None,
         );
         let _ = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -8277,6 +8402,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
                     format!("s-{id}"),
                     id.into(),
                     "L",
+                    None,
                     None,
                 )
             });
@@ -11926,5 +12052,853 @@ rule = [
                 );
             }
         }
+    }
+
+    /// Stub provider. Generation usage comes only from a `usage:in,out,read,create`
+    /// marker in the canonical text. Missing marker fails the request.
+    struct FixedUsageProvider;
+
+    fn usage_from_text(text: &str) -> Result<omni_core::CanonicalUsage, ProviderError> {
+        let Some(rest) = text.split("usage:").nth(1) else {
+            return Err(ProviderError::BadRequest("missing usage marker".into()));
+        };
+        let spec: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == ',')
+            .collect();
+        let parts: Vec<&str> = spec.split(',').collect();
+        if parts.len() != 4 || parts.iter().any(|part| part.is_empty()) {
+            return Err(ProviderError::BadRequest(format!(
+                "bad usage marker: {spec}"
+            )));
+        }
+        let mut nums = [0u64; 4];
+        for (index, part) in parts.iter().enumerate() {
+            nums[index] = part
+                .parse()
+                .map_err(|_| ProviderError::BadRequest(format!("bad usage number: {part}")))?;
+        }
+        Ok(omni_core::CanonicalUsage {
+            input_tokens: nums[0],
+            output_tokens: nums[1],
+            cache_read: nums[2],
+            cache_creation: nums[3],
+            ..Default::default()
+        })
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FixedUsageProvider {
+        fn id(&self) -> &'static str {
+            "fixed"
+        }
+
+        async fn send(
+            &self,
+            req: omni_core::CanonicalRequest,
+        ) -> Result<CanonicalResponse, ProviderError> {
+            let text = req
+                .messages
+                .iter()
+                .map(|message| message.content.as_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let usage = usage_from_text(&text)?;
+            Ok(CanonicalResponse {
+                model: req.model,
+                content: "ok".into(),
+                finish_reason: Some("stop".into()),
+                usage,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Native Anthropic stub. Generation frames carry the same marker.
+    /// count_tokens returns a fixed estimate and does not read it as generation usage.
+    struct FixedNative;
+
+    fn prepared_native(
+        raw_body: serde_json::Value,
+        require_usage: bool,
+    ) -> Result<omni_core::PreparedAnthropicNative, ProviderError> {
+        if require_usage {
+            usage_from_text(&raw_body.to_string())?;
+        }
+        let model = raw_body
+            .get("model")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string();
+        let stream = raw_body
+            .get("stream")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        Ok(omni_core::PreparedAnthropicNative::new(
+            model.clone(),
+            model.clone(),
+            model,
+            stream,
+            Vec::new(),
+            raw_body,
+        ))
+    }
+
+    #[async_trait::async_trait]
+    impl AnthropicNativeSurface for FixedNative {
+        fn prepare_messages(
+            &self,
+            raw_body: serde_json::Value,
+            _inject_identity: bool,
+        ) -> Result<omni_core::PreparedAnthropicNative, ProviderError> {
+            prepared_native(raw_body, true)
+        }
+
+        fn prepare_count_tokens(
+            &self,
+            raw_body: serde_json::Value,
+        ) -> Result<omni_core::PreparedAnthropicNative, ProviderError> {
+            prepared_native(raw_body, false)
+        }
+
+        async fn send_messages_json(
+            &self,
+            prepared: &omni_core::PreparedAnthropicNative,
+            _session_key: &str,
+        ) -> Result<serde_json::Value, ProviderError> {
+            let usage = usage_from_text(&prepared.body().to_string())?;
+            Ok(serde_json::json!({
+                "id": "msg_fixed",
+                "type": "message",
+                "role": "assistant",
+                "model": prepared.model_canonical,
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_read_input_tokens": usage.cache_read,
+                    "cache_creation_input_tokens": usage.cache_creation
+                }
+            }))
+        }
+
+        async fn send_messages_stream(
+            &self,
+            prepared: &omni_core::PreparedAnthropicNative,
+            _session_key: &str,
+        ) -> Result<NativeAnthropicSseStream, ProviderError> {
+            let usage = usage_from_text(&prepared.body().to_string())?;
+            let frames = vec![
+                Ok(omni_core::NativeAnthropicSseFrame {
+                    event: "message_start".into(),
+                    data: serde_json::json!({
+                        "type": "message_start",
+                        "message": {
+                            "usage": {
+                                "input_tokens": usage.input_tokens,
+                                "cache_read_input_tokens": usage.cache_read,
+                                "cache_creation_input_tokens": usage.cache_creation
+                            }
+                        }
+                    }),
+                }),
+                Ok(omni_core::NativeAnthropicSseFrame {
+                    event: "content_block_delta".into(),
+                    data: serde_json::json!({
+                        "type": "content_block_delta",
+                        "delta": {"type": "text_delta", "text": "ok"}
+                    }),
+                }),
+                Ok(omni_core::NativeAnthropicSseFrame {
+                    event: "message_delta".into(),
+                    data: serde_json::json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn"},
+                        "usage": {"output_tokens": usage.output_tokens}
+                    }),
+                }),
+                Ok(omni_core::NativeAnthropicSseFrame {
+                    event: "message_stop".into(),
+                    data: serde_json::json!({"type": "message_stop"}),
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(frames)))
+        }
+
+        async fn send_count_tokens(
+            &self,
+            _prepared: &omni_core::PreparedAnthropicNative,
+            _session_key: &str,
+        ) -> Result<serde_json::Value, ProviderError> {
+            Ok(serde_json::json!({"input_tokens": 999}))
+        }
+    }
+
+    fn usage_marker(usage: (u64, u64, u64, u64)) -> String {
+        format!("usage:{},{},{},{}", usage.0, usage.1, usage.2, usage.3)
+    }
+
+    /// Domain-separated SHA-256 of a raw key. This is the unkeyed digest the
+    /// reports must not contain. It is not the HMAC attribution id.
+    fn unkeyed_domain_sha256(raw_key: &str) -> String {
+        const DOMAIN: &[u8] = b"omni-gateway-key-v1\0";
+        let mut input = Vec::with_capacity(DOMAIN.len() + raw_key.len());
+        input.extend_from_slice(DOMAIN);
+        input.extend_from_slice(raw_key.as_bytes());
+        let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+        let bytes = digest.as_ref();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn id_for_tokens(view: &DurableView, usage: (u64, u64, u64, u64)) -> String {
+        let mut matches = view
+            .keys
+            .iter()
+            .filter(|row| (row.3, row.4, row.5, row.6) == usage)
+            .map(|row| row.0.clone());
+        let id = matches
+            .next()
+            .unwrap_or_else(|| panic!("no key with tokens {usage:?} in {view:?}"));
+        assert!(
+            matches.next().is_none(),
+            "two keys share tokens {usage:?} in {view:?}"
+        );
+        id
+    }
+
+    fn sum_usage(rows: &[(u64, u64, u64, u64)]) -> (u64, u64, u64, u64) {
+        rows.iter().fold((0, 0, 0, 0), |acc, row| {
+            (acc.0 + row.0, acc.1 + row.1, acc.2 + row.2, acc.3 + row.3)
+        })
+    }
+
+    fn usage_providers() -> HashMap<String, ProviderEntry> {
+        let mut grok = grok_entry("http://127.0.0.1:9");
+        grok.provider = Arc::new(FixedUsageProvider);
+        grok.anthropic_native = None;
+        let mut claude = claude_entry();
+        claude.provider = Arc::new(FixedUsageProvider);
+        claude.anthropic_native = Some(Arc::new(FixedNative));
+        HashMap::from([("grok".into(), grok), ("claude".into(), claude)])
+    }
+
+    fn app_with_stats(stats: Arc<Stats>) -> Arc<AppState> {
+        Arc::new(AppState {
+            providers: usage_providers(),
+            stats: Some(stats),
+            conversation_log: None,
+            strict_cloud_fidelity: false,
+            anthropic_auth_scheme: AnthropicAuthScheme::ApiKey,
+        })
+    }
+
+    fn json_request(
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        x_api_key: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        if let Some(token) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(key) = x_api_key {
+            builder = builder.header("x-api-key", key);
+        }
+        let payload = body
+            .map(|value| Body::from(serde_json::to_vec(&value).expect("json body")))
+            .unwrap_or_else(Body::empty);
+        builder.body(payload).expect("request")
+    }
+
+    async fn execute(app: &axum::Router, request: Request<Body>) -> (StatusCode, String) {
+        use tower::ServiceExt;
+        let response = app.clone().oneshot(request).await.expect("router response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 << 20)
+            .await
+            .expect("response body");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8 body");
+        (status, text)
+    }
+
+    async fn expect_ok(app: &axum::Router, request: Request<Body>, what: &str) -> String {
+        let (status, body) = execute(app, request).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        body
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DurableView {
+        requests: u64,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_create: u64,
+        errors: u64,
+        keys: Vec<(String, u64, String, u64, u64, u64, u64)>,
+        models: Vec<(String, u64, u64, u64, u64, u64)>,
+    }
+
+    fn durable_view(stats: &Stats) -> DurableView {
+        let snap = stats.snapshot();
+        let mut ids: Vec<String> = snap.api_keys.keys().cloned().collect();
+        for id in snap.api_key_usage.keys() {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.clone());
+            }
+        }
+        ids.sort();
+        let keys = ids
+            .into_iter()
+            .map(|id| {
+                let count = snap.api_keys.get(&id).copied().unwrap_or(0);
+                let usage = snap.api_key_usage.get(&id);
+                (
+                    id,
+                    count,
+                    usage.map(|row| row.display.clone()).unwrap_or_default(),
+                    usage.map(|row| row.input_tokens).unwrap_or(0),
+                    usage.map(|row| row.output_tokens).unwrap_or(0),
+                    usage.map(|row| row.cache_read_input_tokens).unwrap_or(0),
+                    usage
+                        .map(|row| row.cache_creation_input_tokens)
+                        .unwrap_or(0),
+                )
+            })
+            .collect();
+        let mut models: Vec<_> = snap
+            .models
+            .iter()
+            .map(|(name, model)| {
+                (
+                    name.clone(),
+                    model.requests,
+                    model.input_tokens,
+                    model.output_tokens,
+                    model.cache_read_input_tokens,
+                    model.cache_creation_input_tokens,
+                )
+            })
+            .collect();
+        models.sort();
+        DurableView {
+            requests: snap.total_requests,
+            input: snap.total_input_tokens,
+            output: snap.total_output_tokens,
+            cache_read: snap.total_cache_read_input_tokens,
+            cache_create: snap.total_cache_creation_input_tokens,
+            errors: snap.errors,
+            keys,
+            models,
+        }
+    }
+
+    fn assert_key(
+        view: &DurableView,
+        id: &str,
+        requests: u64,
+        usage: (u64, u64, u64, u64),
+        display: &str,
+    ) {
+        let row = view
+            .keys
+            .iter()
+            .find(|row| row.0 == id)
+            .unwrap_or_else(|| panic!("missing key {id} in {view:?}"));
+        assert_eq!(row.1, requests, "requests for {id}");
+        assert_eq!(row.2, display, "display for {id}");
+        assert_eq!(
+            (row.3, row.4, row.5, row.6),
+            usage,
+            "generation tokens for {id}"
+        );
+    }
+
+    fn assert_model(view: &DurableView, name: &str, requests: u64, usage: (u64, u64, u64, u64)) {
+        let row = view
+            .models
+            .iter()
+            .find(|row| row.0 == name)
+            .unwrap_or_else(|| panic!("missing model {name} in {view:?}"));
+        assert_eq!(row.1, requests, "requests for {name}");
+        assert_eq!((row.2, row.3, row.4, row.5), usage, "tokens for {name}");
+    }
+
+    #[tokio::test]
+    async fn test_gateway_key_usage_on_every_inference_route() {
+        // Two configured keys share a display mask. The stored ids come from
+        // the stats database. sha_a and sha_b are the unkeyed digests the
+        // reports must not contain.
+        const KEY_A: &str = "abcdAAAAzzzzwxyz";
+        const KEY_B: &str = "abcdBBBBzzzzwxyz";
+        const MASK: &str = "abcd...wxyz";
+        const GROK: &str = "grok:grok-4.7";
+        const CLAUDE: &str = "claude:claude-sonnet-5-5";
+        const LEGACY: &str = "legacy:old-model";
+
+        let sha_a = unkeyed_domain_sha256(KEY_A);
+        let sha_b = unkeyed_domain_sha256(KEY_B);
+        assert_eq!(
+            sha_a,
+            "76204ec0b8944cdfd0c9df5f5ef3fa483acf19a0dfc9d7d0ce93dd0c6438b27e"
+        );
+        assert_eq!(
+            sha_b,
+            "078c038371a286be11f0294e33871c3f61ba5dfb48100ba5edb7ccdff90e9881"
+        );
+        assert_eq!(auth_key_id(KEY_A), MASK);
+        assert_eq!(auth_key_id(KEY_B), MASK);
+        let session_req: ChatCompletionRequest =
+            serde_json::from_str(r#"{"model":"grok:grok-4.7","messages":[]}"#).unwrap();
+        let session = chat_session_id(&HeaderMap::new(), &session_req, Some(MASK));
+        assert_eq!(session, format!("key:{MASK}"));
+        assert_ne!(session, format!("key:{sha_a}"));
+
+        let key_a_chat = [(10, 1, 2, 3), (20, 4, 5, 6)];
+        let key_a_responses = [(30, 7, 8, 9), (40, 10, 11, 12)];
+        let key_b_native = [(50, 13, 14, 15), (60, 16, 17, 18)];
+        let key_b_translated = [(70, 19, 20, 21), (80, 22, 23, 24)];
+        let unauth = (1000, 2000, 3000, 4000);
+        let legacy = (7, 8, 9, 10);
+        let extra = (1, 1, 1, 1);
+        let key_a_usage = sum_usage(
+            &key_a_chat
+                .into_iter()
+                .chain(key_a_responses)
+                .collect::<Vec<_>>(),
+        );
+        let key_b_usage = sum_usage(
+            &key_b_native
+                .into_iter()
+                .chain(key_b_translated)
+                .collect::<Vec<_>>(),
+        );
+
+        let stats_file = TempStats(temp_stats_path());
+        let path = stats_file.0.clone();
+        let stats = Arc::new(Stats::open(&path).expect("open stats"));
+        stats.record_request(LEGACY, None);
+        stats.record_response(
+            LEGACY,
+            TokenUsage {
+                input_tokens: legacy.0,
+                output_tokens: legacy.1,
+                cache_read_input_tokens: legacy.2,
+                cache_creation_input_tokens: legacy.3,
+            },
+            None,
+            1.0,
+            None,
+        );
+
+        let state = app_with_stats(stats.clone());
+        let auth_keys = Arc::new(HashSet::from([KEY_A.to_string(), KEY_B.to_string()]));
+        let auth_app = build_router(state.clone(), auth_keys);
+        let open_app = build_router(state.clone(), Arc::new(HashSet::new()));
+
+        let chat_body = |usage: (u64, u64, u64, u64), stream: bool| {
+            serde_json::json!({
+                "model": GROK,
+                "stream": stream,
+                "messages": [{"role": "user", "content": usage_marker(usage)}]
+            })
+        };
+        let responses_body = |usage: (u64, u64, u64, u64), stream: bool| {
+            serde_json::json!({
+                "model": GROK,
+                "stream": stream,
+                "input": usage_marker(usage)
+            })
+        };
+        let messages_body = |model: &str, usage: (u64, u64, u64, u64), stream: bool| {
+            serde_json::json!({
+                "model": model,
+                "max_tokens": 32,
+                "stream": stream,
+                "messages": [{"role": "user", "content": usage_marker(usage)}]
+            })
+        };
+
+        let chat_ns = expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/chat/completions",
+                Some(KEY_A),
+                None,
+                Some(chat_body(key_a_chat[0], false)),
+            ),
+            "chat non-stream",
+        )
+        .await;
+        assert!(chat_ns.contains("ok"), "{chat_ns}");
+        let chat_stream = expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/chat/completions",
+                Some(KEY_A),
+                None,
+                Some(chat_body(key_a_chat[1], true)),
+            ),
+            "chat stream",
+        )
+        .await;
+        assert!(chat_stream.contains("[DONE]"), "{chat_stream}");
+        expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/responses",
+                Some(KEY_A),
+                None,
+                Some(responses_body(key_a_responses[0], false)),
+            ),
+            "responses non-stream",
+        )
+        .await;
+        expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/responses",
+                Some(KEY_A),
+                None,
+                Some(responses_body(key_a_responses[1], true)),
+            ),
+            "responses stream",
+        )
+        .await;
+
+        expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/messages",
+                None,
+                Some(KEY_B),
+                Some(messages_body(CLAUDE, key_b_native[0], false)),
+            ),
+            "native messages",
+        )
+        .await;
+        let native_stream = expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/messages",
+                None,
+                Some(KEY_B),
+                Some(messages_body(CLAUDE, key_b_native[1], true)),
+            ),
+            "native messages stream",
+        )
+        .await;
+        assert!(native_stream.contains("message_stop"), "{native_stream}");
+        expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/messages",
+                None,
+                Some(KEY_B),
+                Some(messages_body(GROK, key_b_translated[0], false)),
+            ),
+            "translated messages",
+        )
+        .await;
+        expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/messages",
+                None,
+                Some(KEY_B),
+                Some(messages_body(GROK, key_b_translated[1], true)),
+            ),
+            "translated messages stream",
+        )
+        .await;
+        let counted = expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/messages/count_tokens",
+                None,
+                Some(KEY_B),
+                Some(serde_json::json!({
+                    "model": CLAUDE,
+                    "messages": [{"role": "user", "content": "count only"}]
+                })),
+            ),
+            "count_tokens",
+        )
+        .await;
+        assert!(counted.contains("999"), "{counted}");
+
+        let before_reads = durable_view(&stats);
+        let id_a = id_for_tokens(&before_reads, key_a_usage);
+        let id_b = id_for_tokens(&before_reads, key_b_usage);
+        assert_ne!(id_a, id_b, "shared mask must stay two keys");
+        assert_ne!(id_a, sha_a, "attribution must not be the unkeyed digest");
+        assert_ne!(id_b, sha_b, "attribution must not be the unkeyed digest");
+        assert_ne!(session, format!("key:{id_a}"));
+        assert_eq!(before_reads.errors, 0, "{before_reads:?}");
+        assert_eq!(stats.snapshot().active_requests, 0);
+        assert_key(&before_reads, &id_a, 4, key_a_usage, MASK);
+        assert_key(&before_reads, &id_b, 5, key_b_usage, MASK);
+        assert_eq!(before_reads.keys.len(), 2, "{before_reads:?}");
+        let grok_usage = sum_usage(&[key_a_usage, sum_usage(&key_b_translated)]);
+        let claude_usage = sum_usage(&key_b_native);
+        assert_model(&before_reads, GROK, 6, grok_usage);
+        assert_model(&before_reads, CLAUDE, 3, claude_usage);
+        assert_model(&before_reads, LEGACY, 1, legacy);
+        assert_eq!(
+            before_reads.requests,
+            1 + 4 + 5,
+            "legacy plus authenticated requests"
+        );
+        assert!(!before_reads.keys.iter().any(|row| row.0 == LEGACY));
+        assert!(
+            !before_reads
+                .keys
+                .iter()
+                .any(|row| row.0.contains(KEY_A) || row.0.contains(KEY_B))
+        );
+
+        for path in [
+            "/health",
+            "/v1/models",
+            "/models",
+            "/stats",
+            "/stats/json",
+            "/stats?format=json",
+        ] {
+            expect_ok(
+                &auth_app,
+                json_request("GET", path, Some(KEY_A), None, None),
+                path,
+            )
+            .await;
+        }
+        assert_eq!(durable_view(&stats), before_reads, "reads add no usage");
+
+        expect_ok(
+            &open_app,
+            json_request(
+                "POST",
+                "/v1/chat/completions",
+                None,
+                None,
+                Some(chat_body(unauth, false)),
+            ),
+            "unauthenticated chat",
+        )
+        .await;
+        let after_unauth = durable_view(&stats);
+        assert_eq!(
+            after_unauth.keys, before_reads.keys,
+            "unauth stays off keys"
+        );
+        assert_eq!(after_unauth.requests, before_reads.requests + 1);
+        assert_eq!(after_unauth.input, before_reads.input + unauth.0);
+        assert_eq!(after_unauth.output, before_reads.output + unauth.1);
+        assert_eq!(after_unauth.cache_read, before_reads.cache_read + unauth.2);
+        assert_eq!(
+            after_unauth.cache_create,
+            before_reads.cache_create + unauth.3
+        );
+        assert_model(&after_unauth, GROK, 7, sum_usage(&[grok_usage, unauth]));
+        assert_model(&after_unauth, CLAUDE, 3, claude_usage);
+        assert_model(&after_unauth, LEGACY, 1, legacy);
+
+        let persisted = after_unauth;
+        drop(auth_app);
+        drop(open_app);
+        drop(state);
+        drop(stats);
+
+        let stats = Arc::new(Stats::open(&path).expect("reopen stats"));
+        let reopened = durable_view(&stats);
+        assert_eq!(reopened, persisted, "per-key split survives reopen");
+        assert_model(&reopened, LEGACY, 1, legacy);
+        assert!(!reopened.keys.iter().any(|row| row.0 == LEGACY));
+        assert_key(&reopened, &id_a, 4, key_a_usage, MASK);
+
+        let state = app_with_stats(stats.clone());
+        let auth_app = build_router(
+            state.clone(),
+            Arc::new(HashSet::from([KEY_A.to_string(), KEY_B.to_string()])),
+        );
+        expect_ok(
+            &auth_app,
+            json_request(
+                "POST",
+                "/v1/chat/completions",
+                Some(KEY_A),
+                None,
+                Some(chat_body(extra, false)),
+            ),
+            "post-reopen chat",
+        )
+        .await;
+        let final_view = durable_view(&stats);
+        let key_a_final = sum_usage(&[key_a_usage, extra]);
+        assert_key(&final_view, &id_a, 5, key_a_final, MASK);
+        assert_key(&final_view, &id_b, 5, key_b_usage, MASK);
+        assert_eq!(final_view.keys.len(), 2);
+        assert_model(&final_view, LEGACY, 1, legacy);
+        assert_eq!(final_view.requests, persisted.requests + 1);
+        assert_eq!(final_view.input, persisted.input + extra.0);
+        assert_eq!(stats.snapshot().active_requests, 0);
+        let key_input: u64 = final_view.keys.iter().map(|row| row.3).sum();
+        assert_eq!(final_view.input - key_input, legacy.0 + unauth.0);
+
+        let human = expect_ok(
+            &auth_app,
+            json_request("GET", "/stats", Some(KEY_A), None, None),
+            "final human stats",
+        )
+        .await;
+        let json_body = expect_ok(
+            &auth_app,
+            json_request("GET", "/stats/json", Some(KEY_A), None, None),
+            "final json stats",
+        )
+        .await;
+        let json_query = expect_ok(
+            &auth_app,
+            json_request("GET", "/stats?format=json", Some(KEY_A), None, None),
+            "final format=json stats",
+        )
+        .await;
+        assert_eq!(durable_view(&stats), final_view, "stats reads add no usage");
+
+        eprintln!("STATS_HUMAN_BEGIN\n{human}\nSTATS_HUMAN_END");
+        eprintln!("STATS_JSON_BEGIN\n{json_body}\nSTATS_JSON_END");
+
+        assert!(human.contains(MASK), "{human}");
+        assert!(human.matches(MASK).count() >= 2, "{human}");
+        assert!(human.contains(&id_a) && human.contains(&id_b), "{human}");
+        assert!(human.contains(&format!("in={}", key_a_final.0)), "{human}");
+        assert!(human.contains(&format!("out={}", key_a_final.1)), "{human}");
+        assert!(
+            human.contains(&format!("read={}", key_a_final.2)),
+            "{human}"
+        );
+        assert!(
+            human.contains(&format!("create={}", key_a_final.3)),
+            "{human}"
+        );
+        assert!(human.contains(&format!("in={}", key_b_usage.0)), "{human}");
+        assert!(human.contains(&format!("out={}", key_b_usage.1)), "{human}");
+        assert!(
+            human.contains(&format!("read={}", key_b_usage.2)),
+            "{human}"
+        );
+        assert!(
+            human.contains(&format!("create={}", key_b_usage.3)),
+            "{human}"
+        );
+        assert!(!human.contains(KEY_A) && !human.contains(KEY_B), "{human}");
+        assert!(
+            !human.contains(&sha_a) && !human.contains(&sha_b),
+            "{human}"
+        );
+
+        for body in [&json_body, &json_query] {
+            let parsed: serde_json::Value = serde_json::from_str(body).expect("stats json");
+            assert!(parsed["api_keys"][&id_a].is_number(), "{body}");
+            assert!(parsed["api_keys"][&id_b].is_number(), "{body}");
+            assert_eq!(parsed["api_keys"][&id_a], 5, "{body}");
+            assert_eq!(parsed["api_keys"][&id_b], 5, "{body}");
+            assert_eq!(parsed["api_key_usage"][&id_a]["display"], MASK, "{body}");
+            assert_eq!(parsed["api_key_usage"][&id_b]["display"], MASK, "{body}");
+            assert_eq!(
+                parsed["api_key_usage"][&id_a]["input_tokens"],
+                key_a_final.0
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_a]["output_tokens"],
+                key_a_final.1
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_a]["cache_read_input_tokens"],
+                key_a_final.2
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_a]["cache_creation_input_tokens"],
+                key_a_final.3
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_b]["input_tokens"],
+                key_b_usage.0
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_b]["output_tokens"],
+                key_b_usage.1
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_b]["cache_read_input_tokens"],
+                key_b_usage.2
+            );
+            assert_eq!(
+                parsed["api_key_usage"][&id_b]["cache_creation_input_tokens"],
+                key_b_usage.3
+            );
+            assert!(!body.contains(KEY_A) && !body.contains(KEY_B), "{body}");
+            assert!(!body.contains(&sha_a) && !body.contains(&sha_b), "{body}");
+            for field in [
+                "total_input_tokens",
+                "total_output_tokens",
+                "total_cache_read_input_tokens",
+                "total_cache_creation_input_tokens",
+            ] {
+                assert_ne!(
+                    parsed[field], 999,
+                    "{field} absorbed the count_tokens estimate"
+                );
+            }
+        }
+
+        drop(auth_app);
+        drop(state);
+        drop(stats);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("stat stats db")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "stats database must stay owner-only");
+        }
+        let stored = std::fs::read(&path).expect("read stats db");
+        assert!(
+            !stored
+                .windows(KEY_A.len())
+                .any(|window| window == KEY_A.as_bytes()),
+            "raw key A stored in stats db"
+        );
+        assert!(
+            !stored
+                .windows(KEY_B.len())
+                .any(|window| window == KEY_B.as_bytes()),
+            "raw key B stored in stats db"
+        );
+        let _keep_file = stats_file;
     }
 }

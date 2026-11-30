@@ -32,6 +32,8 @@ async-stream.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+# The gateway-key route test computes the unkeyed SHA-256 digest on its own.
+ring = "0.17"
 async-trait = "0.1"
 # Enable the build-and-locate helper used by the subprocess integration tests.
 omni-common = { path = "../../omni-common", features = ["test-support"] }

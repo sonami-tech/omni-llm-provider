@@ -25,6 +25,8 @@ chrono.workspace = true
 futures-util.workspace = true
 async-stream.workspace = true
 libc = "0.2"
+# HMAC-SHA256 and the random gateway-key secret. Already used by provider-claude.
+ring = "0.17"
 
 [dev-dependencies]
 # The SpannedStream isolation test installs a capturing subscriber to prove no

@@ -59,7 +59,9 @@ pub use responses::{
     ResponsesRequest, ResponsesResponse, responses_from_canonical, responses_to_canonical,
     sse_from_canonical_stream_responses,
 };
-pub use stats::{ActiveRequestGuard, Stats, StatsSnapshot, TokenUsage};
+pub use stats::{
+    ActiveRequestGuard, KeyAttribution, KeyUsageStats, Stats, StatsSnapshot, TokenUsage,
+};
 pub use timeouts::{
     OAUTH_REQUEST_TIMEOUT, UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_ERROR_BODY_PREFIX,
     UPSTREAM_ERROR_BODY_READ_TIMEOUT, UPSTREAM_HEADERS_TIMEOUT, UPSTREAM_REQUEST_TIMEOUT,
