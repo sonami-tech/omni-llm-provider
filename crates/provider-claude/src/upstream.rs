@@ -1058,7 +1058,7 @@ impl UpstreamClient {
     ) -> Result<Value, UpstreamError> {
         let headers = self.build_headers(creds, ctx)?;
         let request = self.http.post(url).headers(headers).body(body).build()?;
-        note_relaxed_tool_choice(ctx);
+        note_request_losses(ctx);
 
         let resp = self.http.execute(request).await?;
 
@@ -1237,7 +1237,7 @@ impl UpstreamClient {
             .headers(headers)
             .body(body)
             .build()?;
-        note_relaxed_tool_choice(ctx);
+        note_request_losses(ctx);
         let send = self.http.execute(request);
         let resp = map_claude_headers_wait(timeout_upstream_headers(send).await)?;
 
@@ -1383,12 +1383,17 @@ fn map_claude_headers_wait<T>(
     }
 }
 
-/// Report a forced tool choice sent as `auto` (one warning plus
-/// `x-omni-dropped` at the HTTP edge). Called after the request is fully
-/// built, just before it is sent, so local failures never report it.
-fn note_relaxed_tool_choice(ctx: &RequestContext) {
+/// Report caller fields this request dropped. Called after the request is
+/// fully built, just before it is sent, so local failures never report them.
+/// One note per field. The HTTP edge turns each note into one warning and
+/// one `x-omni-dropped` token.
+fn note_request_losses(ctx: &RequestContext) {
+    let model = ctx.model.as_deref().unwrap_or_default();
     if let Some(kind) = ctx.relaxed_tool_choice {
-        omni_common::note_relaxed_tool_choice(ctx.model.as_deref().unwrap_or_default(), kind);
+        omni_common::note_relaxed_tool_choice(model, kind);
+    }
+    if ctx.dropped_image_detail {
+        omni_common::note_dropped_image_detail(model);
     }
 }
 

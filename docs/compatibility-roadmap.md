@@ -27,6 +27,18 @@ responses, including when the upstream request fails after the drop. The REST pa
 wire compatibility. The split follows the transport actually used, not the
 model name. See `docs/providers/codex/README.md`.
 
+## Image detail
+
+Settled with the compatibility matrix, not an open phase. Chat Completions
+and Responses store image `detail` as absent or exactly `auto`, `low`, `high`,
+or `original`. Absent stays distinct from explicit `auto`. Codex and Grok
+forward those four values unchanged and omit an absent value, including on
+tool-result images and the Grok Chat tool-image hoist. Claude receives the
+image and omits `detail`. Explicit `low`, `high`, or `original` on Claude sets
+`x-omni-dropped: image.detail` and one warning. Explicit `auto`, an absent
+value, and a local HTTP 400 record nothing. Anthropic Messages image `detail`
+is ignored. See `docs/compatibility-matrix.md`.
+
 ## Phase 1: Extras Contract
 
 Goal: make provider-specific extras behavior explicit and testable.

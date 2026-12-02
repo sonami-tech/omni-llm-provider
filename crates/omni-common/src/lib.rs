@@ -26,8 +26,8 @@ pub mod timeouts;
 pub use anthropic::{
     AnthropicMapError, AnthropicProtocolError, ToolResultPart, anthropic_to_canonical,
     canonical_to_anthropic, encode_tool_result_content, encode_tool_result_parts,
-    parse_anthropic_object_no_dup_keys, peek_model_string, responses_tool_result_output,
-    sse_from_canonical_stream_anthropic,
+    parse_anthropic_object_no_dup_keys, peek_model_string, responses_input_image,
+    responses_tool_result_output, sse_from_canonical_stream_anthropic,
 };
 pub use anthropic_native_stats::{
     accumulate_anthropic_stream_usage, is_anthropic_content_delta,
@@ -36,8 +36,9 @@ pub use anthropic_native_stats::{
 pub use auth::{ApiKeyId, auth_layer};
 pub use conversation_log::{ConversationLog, DEFAULT_LOG_BACKUPS, DEFAULT_LOG_MAX_BYTES};
 pub use dropped_output_cap::{
-    DROPPED_OUTPUT_CAP_HEADER, DROPPED_OUTPUT_CAP_HEADER_VALUE, DROPPED_TOOL_CHOICE_HEADER_VALUE,
-    DroppedOutputCap, RelaxedToolChoice, dropped_output_cap, note_dropped_output_cap,
+    DROPPED_IMAGE_DETAIL_HEADER_VALUE, DROPPED_OUTPUT_CAP_HEADER, DROPPED_OUTPUT_CAP_HEADER_VALUE,
+    DROPPED_TOOL_CHOICE_HEADER_VALUE, DroppedImageDetail, DroppedOutputCap, RelaxedToolChoice,
+    dropped_image_detail, dropped_output_cap, note_dropped_image_detail, note_dropped_output_cap,
     note_relaxed_tool_choice, relaxed_tool_choice, with_inbound_route,
 };
 pub use env::{env_nonempty, headers_from_env, parse_custom_headers};

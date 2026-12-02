@@ -1298,8 +1298,10 @@ fn stats_json_response(state: &AppState) -> Response {
 
 /// One warning per dropped or relaxed field, and its token merged into
 /// `x-omni-dropped`. Sources: the Codex WebSocket path removed a caller output
-/// cap; the Claude provider sent a forced tool choice as `auto`. No-op when
-/// neither happened. Success and upstream-error responses both get the header.
+/// cap; the Claude provider sent a forced tool choice as `auto`; the Claude
+/// provider omitted explicit image `detail` (`low`, `high`, or `original`).
+/// No-op when none happened. Success and upstream-error responses both get
+/// the header.
 fn observe_dropped_output_cap(response: Option<&mut Response>) {
     let mut tokens: Vec<&'static str> = Vec::new();
     if let Some(dropped) = omni_common::dropped_output_cap() {
@@ -1319,6 +1321,14 @@ fn observe_dropped_output_cap(response: Option<&mut Response>) {
             "claude forced tool_choice sent as auto"
         );
         tokens.push(omni_common::DROPPED_TOOL_CHOICE_HEADER_VALUE);
+    }
+    if let Some(dropped) = omni_common::dropped_image_detail() {
+        warn!(
+            model = %dropped.model,
+            route = %dropped.route,
+            "claude dropped image detail"
+        );
+        tokens.push(omni_common::DROPPED_IMAGE_DETAIL_HEADER_VALUE);
     }
     if tokens.is_empty() {
         return;
@@ -1348,7 +1358,9 @@ fn observe_dropped_output_cap(response: Option<&mut Response>) {
 }
 
 fn has_dropped_field_note() -> bool {
-    omni_common::dropped_output_cap().is_some() || omni_common::relaxed_tool_choice().is_some()
+    omni_common::dropped_output_cap().is_some()
+        || omni_common::relaxed_tool_choice().is_some()
+        || omni_common::dropped_image_detail().is_some()
 }
 
 async fn finish_with_dropped_output_cap<F>(
@@ -5888,22 +5900,553 @@ requires_openai_auth = false
         });
     }
 
+    fn image_detail_warning_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+        lines
+            .iter()
+            .copied()
+            .filter(|line| {
+                line.contains("claude dropped image detail")
+                    && line.split_whitespace().any(|token| token == "WARN")
+            })
+            .collect()
+    }
+
+    fn image_source_urls(value: &Value) -> Vec<String> {
+        fn walk(value: &Value, urls: &mut Vec<String>) {
+            match value {
+                Value::Object(map) => {
+                    if map.get("type").and_then(|kind| kind.as_str()) == Some("image") {
+                        if let Some(url) = map
+                            .get("source")
+                            .and_then(|source| source.get("url"))
+                            .and_then(|url| url.as_str())
+                        {
+                            urls.push(url.to_string());
+                        }
+                    }
+                    for child in map.values() {
+                        walk(child, urls);
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        walk(child, urls);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut urls = Vec::new();
+        walk(value, &mut urls);
+        urls
+    }
+
+    fn assert_json_has_no_detail_key(label: &str, value: &Value) {
+        match value {
+            Value::Object(map) => {
+                assert!(
+                    !map.contains_key("detail"),
+                    "{label} must omit image detail: {value}"
+                );
+                for child in map.values() {
+                    assert_json_has_no_detail_key(label, child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    assert_json_has_no_detail_key(label, child);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn image_detail_bad_strings_are_400_before_dispatch() {
+        // WHY: issue #67. Empty, unknown, and wrong-case image detail is a
+        // client error. Chat and Responses, including tool-result images,
+        // reject it before any provider request.
+        let _guard = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let server = MockServer::start().await;
+        let mut providers = HashMap::new();
+        providers.insert("claude".into(), claude_entry_with_base(&server.uri()));
+        let state = state_with(providers);
+        let chat = |detail: &str, tool: bool| {
+            let image = serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/a.png", "detail": detail}
+            });
+            let messages = if tool {
+                serde_json::json!([{"role": "tool", "tool_call_id": "c1", "content": [image]}])
+            } else {
+                serde_json::json!([{"role": "user", "content": [image]}])
+            };
+            serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+                "model": "claude-sonnet-5-5",
+                "messages": messages
+            }))
+            .unwrap()
+        };
+        let responses = |detail: &str, tool: bool| {
+            let part = serde_json::json!({
+                "type": "input_image",
+                "image_url": "https://example.com/a.png",
+                "detail": detail
+            });
+            let input = if tool {
+                serde_json::json!([{
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": [part]
+                }])
+            } else {
+                serde_json::json!([{"role": "user", "content": [part]}])
+            };
+            serde_json::from_value::<omni_common::ResponsesRequest>(serde_json::json!({
+                "model": "claude-sonnet-5-5",
+                "input": input
+            }))
+            .unwrap()
+        };
+        for bad in ["", "HIGH", "ultra"] {
+            for tool in [false, true] {
+                match call_chat_handler(state.clone(), chat(bad, tool)).await {
+                    Err(AppError::BadRequest(message)) => assert!(
+                        message.contains("unsupported image detail"),
+                        "chat {bad} tool={tool}: {message}"
+                    ),
+                    other => panic!("chat {bad} tool={tool} must be 400: {other:?}"),
+                }
+                match call_responses_handler(state.clone(), responses(bad, tool)).await {
+                    Err(AppError::BadRequest(message)) => assert!(
+                        message.contains("unsupported image detail"),
+                        "responses {bad} tool={tool}: {message}"
+                    ),
+                    other => panic!("responses {bad} tool={tool} must be 400: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "invalid image detail must not be dispatched"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_detail_non_string_keeps_body_parser_status() {
+        // WHY: issue #67. A non-string detail stays the JSON extractor's
+        // rejection. New validation must not remap it to the string-detail 400.
+        use tower::ServiceExt;
+        let post = |path: &'static str, body: String| async move {
+            let app = mk_app_with(HashMap::new(), Arc::new(HashSet::new()));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .expect("router responds");
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        };
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "claude-sonnet-5-5",
+                    "messages": [{"role": "user", "content": [{
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.com/a.png", "detail": 1}
+                    }]}]
+                }),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({
+                    "model": "claude-sonnet-5-5",
+                    "input": [{"role": "user", "content": [{
+                        "type": "input_image",
+                        "image_url": "https://example.com/a.png",
+                        "detail": true
+                    }]}]
+                }),
+            ),
+        ];
+        for (path, body) in cases {
+            let (status, text) = post(path, body.to_string()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {text}");
+            assert!(
+                !text.contains("unsupported image detail"),
+                "{path} remapped a non-string: {text}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[traced_test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_claude_image_detail_loss_header_on_success_error_and_stream() {
+        // WHY: issue #67. Explicit low, high, or original sent to Claude sets
+        // x-omni-dropped: image.detail once and logs one warning, on success,
+        // upstream error, and stream. The image is still sent. auto, absent,
+        // native Anthropic detail, count_tokens, and a local 400 record nothing.
+        let _guard = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _creds = TempClaudeCreds::install("image-detail");
+        let server = MockServer::start().await;
+        mount_claude_tool_choice_upstream(&server).await;
+        let mut providers = HashMap::new();
+        providers.insert("claude".into(), claude_entry_with_base(&server.uri()));
+        let state = state_with(providers);
+        const SECRET_URL: &str = "https://example.com/secret-image.png";
+        const SECRET_TOOL_URL: &str = "https://example.com/secret-tool.png";
+
+        let chat =
+            |user_detail: Option<&str>, text: &str, stream: bool, tool_detail: Option<&str>| {
+                let mut image_url = serde_json::json!({"url": SECRET_URL});
+                if let Some(detail) = user_detail {
+                    image_url["detail"] = Value::String(detail.to_string());
+                }
+                let mut messages = vec![serde_json::json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": text},
+                        {"type": "image_url", "image_url": image_url}
+                    ]
+                })];
+                let mut body = serde_json::json!({
+                    "model": "claude-sonnet-5-5",
+                    "stream": stream
+                });
+                if let Some(detail) = tool_detail {
+                    let mut tool_image = serde_json::json!({"url": SECRET_TOOL_URL});
+                    tool_image["detail"] = Value::String(detail.to_string());
+                    messages.push(serde_json::json!({
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "shot", "arguments": "{}"}
+                        }]
+                    }));
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": "c1",
+                        "content": [{"type": "image_url", "image_url": tool_image}]
+                    }));
+                    body["tools"] = serde_json::json!([{
+                        "type": "function",
+                        "function": {"name": "shot", "parameters": {"type": "object"}}
+                    }]);
+                }
+                body["messages"] = serde_json::Value::Array(messages);
+                serde_json::from_value::<ChatCompletionRequest>(body).unwrap()
+            };
+        let responses = |detail: Option<&str>, text: &str, stream: bool| {
+            let mut part = serde_json::json!({
+                "type": "input_image",
+                "image_url": SECRET_URL
+            });
+            if let Some(detail) = detail {
+                part["detail"] = Value::String(detail.to_string());
+            }
+            serde_json::from_value::<omni_common::ResponsesRequest>(serde_json::json!({
+                "model": "claude-sonnet-5-5",
+                "stream": stream,
+                "input": [{"role": "user", "content": [
+                    {"type": "input_text", "text": text},
+                    part
+                ]}]
+            }))
+            .unwrap()
+        };
+        let native = |detail: &str| {
+            serde_json::json!({
+                "model": "claude-sonnet-5-5",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": [{
+                    "type": "image",
+                    "source": {"type": "url", "url": SECRET_URL},
+                    "detail": detail
+                }]}]
+            })
+            .to_string()
+        };
+
+        let mut warnings = 0usize;
+        let mut sent = 0usize;
+        let expect_loss = async |label: &str,
+                                 route: &str,
+                                 ok: bool,
+                                 tool_url: bool,
+                                 upstream_stream: bool,
+                                 resp: Response,
+                                 warnings: &mut usize,
+                                 sent: &mut usize| {
+            assert_eq!(resp.status().is_success(), ok, "{label} status");
+            assert_eq!(output_cap_header(&resp), "image.detail", "{label} header");
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .expect("drain body");
+            if upstream_stream {
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    text.contains("event: response.created"),
+                    "{label} stream body: {text}"
+                );
+            }
+            *warnings += 1;
+            *sent += 1;
+            let expected = *warnings;
+            let sent_now = *sent;
+            logs_assert(|lines| {
+                let all = image_detail_warning_lines(lines);
+                let last = all.last().copied().unwrap_or("");
+                if all.len() != expected {
+                    let hints: Vec<_> = lines
+                        .iter()
+                        .copied()
+                        .filter(|line| line.contains("image detail") || line.contains("WARN"))
+                        .collect();
+                    return Err(format!(
+                        "{label}: expected {expected} warnings, got {}. hints: {hints:?}",
+                        all.len()
+                    ));
+                }
+                if !(last.contains(&format!("route={route}")) && last.contains("claude-sonnet-5-5"))
+                {
+                    return Err(format!("{label}: bad warning {last}"));
+                }
+                if last.contains(SECRET_URL) || last.contains(SECRET_TOOL_URL) {
+                    return Err(format!("{label}: warning leaked an image url: {last}"));
+                }
+                Ok(())
+            });
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), sent_now, "{label} upstream count");
+            let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+            assert_json_has_no_detail_key(label, &body);
+            assert_eq!(
+                body["stream"].as_bool(),
+                Some(upstream_stream),
+                "{label} upstream stream"
+            );
+            let urls = image_source_urls(&body);
+            assert!(
+                urls.iter().any(|url| url == SECRET_URL),
+                "{label} sent the url outside an image block: {body}"
+            );
+            if tool_url {
+                assert!(
+                    urls.iter().any(|url| url == SECRET_TOOL_URL),
+                    "{label} sent the tool url outside an image block: {body}"
+                );
+            }
+        };
+        let expect_quiet =
+            async |label: &str, resp: Response, warnings: &mut usize, sent: &mut usize| {
+                assert!(resp.status().is_success(), "{label} status");
+                assert_no_output_cap_header(&resp);
+                let _ = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .expect("drain body");
+                *sent += 1;
+                let expected = *warnings;
+                let sent_now = *sent;
+                logs_assert(|lines| match image_detail_warning_lines(lines).len() {
+                    n if n == expected => Ok(()),
+                    n => {
+                        let hints: Vec<_> = lines
+                            .iter()
+                            .copied()
+                            .filter(|line| line.contains("image detail") || line.contains("WARN"))
+                            .collect();
+                        Err(format!(
+                            "{label}: expected {expected} warnings, got {n}. hints: {hints:?}"
+                        ))
+                    }
+                });
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), sent_now, "{label} upstream count");
+                let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+                assert_json_has_no_detail_key(label, &body);
+                let urls = image_source_urls(&body);
+                assert!(
+                    urls.iter().any(|url| url == SECRET_URL),
+                    "{label} sent the url outside an image block: {body}"
+                );
+            };
+
+        expect_loss(
+            "chat low",
+            "/v1/chat/completions",
+            true,
+            false,
+            false,
+            call_chat_handler(state.clone(), chat(Some("low"), "ok", false, None))
+                .await
+                .expect("chat low"),
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        expect_loss(
+            "responses stream high",
+            "/v1/responses",
+            true,
+            false,
+            true,
+            call_responses_handler(state.clone(), responses(Some("high"), "ok", true))
+                .await
+                .expect("responses stream"),
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        expect_loss(
+            "tool image original",
+            "/v1/chat/completions",
+            true,
+            true,
+            false,
+            call_chat_handler(
+                state.clone(),
+                chat(Some("auto"), "ok", false, Some("original")),
+            )
+            .await
+            .expect("tool image"),
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        expect_loss(
+            "two lossy images",
+            "/v1/chat/completions",
+            true,
+            true,
+            false,
+            call_chat_handler(state.clone(), chat(Some("low"), "ok", false, Some("high")))
+                .await
+                .expect("two lossy images"),
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        let chat_err =
+            match call_chat_handler(state.clone(), chat(Some("low"), "fail", false, None)).await {
+                Ok(resp) => resp,
+                Err(error) => panic!("upstream error must still carry the header: {error}"),
+            };
+        expect_loss(
+            "chat error",
+            "/v1/chat/completions",
+            false,
+            false,
+            false,
+            chat_err,
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+
+        expect_quiet(
+            "chat auto",
+            call_chat_handler(state.clone(), chat(Some("auto"), "ok", false, None))
+                .await
+                .expect("chat auto"),
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        expect_quiet(
+            "responses absent",
+            call_responses_handler(state.clone(), responses(None, "ok", false))
+                .await
+                .expect("responses absent"),
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        expect_quiet(
+            "native detail",
+            call_anthropic_messages_handler(state.clone(), &native("HIGH")).await,
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+        expect_quiet(
+            "count_tokens detail",
+            call_anthropic_count_tokens_handler(state.clone(), &native("original")).await,
+            &mut warnings,
+            &mut sent,
+        )
+        .await;
+
+        // Valid detail, rejected while Claude builds the request. A parser
+        // 400 cannot catch a loss recorded before that rejection.
+        let local_reject = serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "image_url", "image_url": {
+                    "url": "http://example.com/secret-image.png",
+                    "detail": "high"
+                }}
+            ]}]
+        }))
+        .unwrap();
+        match call_chat_handler(state.clone(), local_reject).await {
+            Err(AppError::BadRequest(message)) => {
+                assert!(message.contains("https://"), "{message}")
+            }
+            other => panic!("local prepare rejection must stay an error: {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), sent);
+        logs_assert(|lines| {
+            let all = image_detail_warning_lines(lines);
+            if all.len() != warnings {
+                return Err(format!(
+                    "expected {warnings} warnings after local 400, got {}",
+                    all.len()
+                ));
+            }
+            if let Some(leak) = all
+                .iter()
+                .find(|line| line.contains(SECRET_URL) || line.contains(SECRET_TOOL_URL))
+            {
+                return Err(format!("warning leaked an image url: {leak}"));
+            }
+            Ok(())
+        });
+    }
+
     #[tokio::test]
     async fn test_dropped_header_merges_tool_choice_with_existing_value() {
-        // WHY: one request can hit two notes, and a response may already carry
-        // the header. Each token must appear once, merged into one value.
+        // WHY: one request can hit several notes, and a response may already
+        // carry the header. Each token must appear once, in order.
         let merged = omni_common::with_inbound_route("/v1/chat/completions", async {
             omni_common::note_dropped_output_cap("m", 5);
             omni_common::note_relaxed_tool_choice("m", "any");
+            omni_common::note_dropped_image_detail("m");
             let mut response = StatusCode::OK.into_response();
             observe_dropped_output_cap(Some(&mut response));
             output_cap_header(&response)
         })
         .await;
-        assert_eq!(merged, "max_output_tokens, tool_choice");
+        assert_eq!(merged, "max_output_tokens, tool_choice, image.detail");
 
         let existing = omni_common::with_inbound_route("/v1/messages", async {
             omni_common::note_relaxed_tool_choice("m", "tool");
+            omni_common::note_dropped_image_detail("m");
+            omni_common::note_dropped_image_detail("other");
             let mut response = StatusCode::OK.into_response();
             response.headers_mut().insert(
                 "x-omni-dropped",
@@ -5915,8 +6458,8 @@ requires_openai_auth = false
             (once, output_cap_header(&response))
         })
         .await;
-        assert_eq!(existing.0, "max_output_tokens, tool_choice");
-        assert_eq!(existing.1, "max_output_tokens, tool_choice");
+        assert_eq!(existing.0, "max_output_tokens, tool_choice, image.detail");
+        assert_eq!(existing.1, "max_output_tokens, tool_choice, image.detail");
     }
 
     #[tokio::test]

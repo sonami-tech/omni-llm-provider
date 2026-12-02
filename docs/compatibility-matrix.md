@@ -16,6 +16,7 @@ Normal tests are hermetic and quota-free. Live provider checks remain opt-in via
 | Tool result loops | Yes | Yes | Yes | Yes | Yes |
 | Image URL input | Yes | Yes | Yes | Yes | Yes |
 | Base64 image input | Yes | Yes | Yes | Yes | Yes |
+| Image `detail` | [Image detail](#image-detail) | [Image detail](#image-detail) | Omitted; loss header for `low` / `high` / `original` | Forwarded | Forwarded |
 | Images in tool results | Yes (`image_url` parts on `role:"tool"`) | Yes (`function_call_output.output` parts) | Yes (native blocks) | Yes (Responses parts; Chat: see below) | Yes (Responses parts) |
 | Audio input | No | No | No | No | No |
 | File input | PDF `file_id` / `file_data` | `input_file` URL / ID / data | PDF URL / data; no OpenAI ID or detail | Responses URL / ID only; Chat rejects files | Responses URL / ID / data |
@@ -56,6 +57,7 @@ used, not the model name. `/v1/messages` still requires `max_tokens`.
 | `tool_choice` `auto` / `none` | Yes | Yes | Yes |
 | `tool_choice` `any` / `tool` | Sent as `auto` ([Tool choice](#tool-choice)) | Yes | Yes |
 | Images (url/base64) | Yes | Yes | Yes |
+| Image `detail` | Ignored | Ignored | Ignored |
 | Images in `tool_result` | Yes | Yes | Yes |
 | Streaming SSE | Yes (raw) | Yes (framed) | Yes (framed) |
 | Thinking wire emit | Yes | No | No |
@@ -134,6 +136,35 @@ caching under Anthropic's normal cache rules.
 
 Grok and Codex forward forced choices unchanged; the current models accept
 them.
+
+## Image detail
+
+Chat Completions and Responses store image `detail` as absent, or as exactly
+`auto`, `low`, `high`, or `original`. Absent is distinct from explicit `auto`.
+A missing field and JSON `null` are both absent. User images and images inside
+tool results use the same rule.
+
+An empty string, an unknown value, or a wrong-case value such as `HIGH` is
+HTTP 400 before Omni sends the request. A non-string keeps the JSON
+body-parser rejection.
+
+Omni omits an absent value on every provider. It forwards `auto`, `low`,
+`high`, and `original` unchanged on Codex REST, Codex ChatGPT WebSocket, Grok
+Responses, and custom Grok Chat. The Grok Chat tool-image hoist keeps that
+value inside `image_url`. Claude receives the image and omits `detail`. Omni
+forwards the image bytes and URL unchanged: no resize, no prompt text standing
+in for `detail`, and no model-specific rule.
+
+When any image on a Claude request has explicit `low`, `high`, or `original`,
+including a tool-result image, the response carries
+`x-omni-dropped: image.detail` once, merged after `max_output_tokens` and
+`tool_choice`. Omni logs one warning with the model and the route. This covers
+success, an upstream error after the send attempt, and streaming. Explicit
+`auto`, an absent value, and a local HTTP 400 record nothing.
+
+Anthropic Messages image `detail` is ignored on every backend. Omni does not
+store it, does not reject the request, and does not record a loss. File
+`detail` is unchanged. `original` is not a file detail value.
 
 Live check through Omni on 2026-11-03, before the Claude change, non-streaming,
 one request per cell:

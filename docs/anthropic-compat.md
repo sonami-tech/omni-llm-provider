@@ -81,6 +81,7 @@ thinking is never emitted on Grok/Codex Anthropic SSE/JSON.
 | Trailing assistant prefill | 400 |
 | `document` / hosted tools / computer use | 400 |
 | Unknown top-level keys | Ignored |
+| Image `detail` | Ignored on every backend. No canonical value and no `x-omni-dropped` record |
 | Adjacent same-role after thinking drop | 400 (fail loud) |
 
 ## Request body size

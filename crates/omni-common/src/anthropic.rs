@@ -74,7 +74,10 @@ pub fn encode_tool_result_content(content: &str, is_error: bool) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolResultPart<'a> {
     Text(String),
-    Image(&'a CanonicalImageSource),
+    Image {
+        source: &'a CanonicalImageSource,
+        detail: Option<&'a str>,
+    },
 }
 
 /// Encode the blocks of a tool result that holds an image, for the
@@ -98,7 +101,10 @@ pub fn encode_tool_result_parts(
                 )));
                 prefix_pending = false;
             }
-            CanonicalBlock::Image { source, .. } => parts.push(ToolResultPart::Image(source)),
+            CanonicalBlock::Image { source, detail, .. } => parts.push(ToolResultPart::Image {
+                source,
+                detail: detail.as_deref(),
+            }),
             _ => return Err("tool results can hold only text and image content".into()),
         }
     }
@@ -120,9 +126,9 @@ pub fn responses_tool_result_output(
     is_error: bool,
 ) -> Result<Value, String> {
     match content {
-        CanonicalContent::Text(text) => Ok(Value::String(encode_tool_result_content(
-            text, is_error,
-        ))),
+        CanonicalContent::Text(text) => {
+            Ok(Value::String(encode_tool_result_content(text, is_error)))
+        }
         CanonicalContent::Blocks(blocks) => Ok(Value::Array(
             encode_tool_result_parts(blocks, is_error)?
                 .into_iter()
@@ -130,13 +136,26 @@ pub fn responses_tool_result_output(
                     ToolResultPart::Text(text) => {
                         serde_json::json!({ "type": "input_text", "text": text })
                     }
-                    ToolResultPart::Image(source) => {
-                        serde_json::json!({ "type": "input_image", "image_url": source.as_image_url() })
+                    ToolResultPart::Image { source, detail } => {
+                        responses_input_image(source, detail)
                     }
                 })
                 .collect(),
         )),
     }
+}
+
+/// Responses `input_image` part. `detail` is omitted when absent so explicit
+/// `auto` stays distinct from a missing field. Codex and Grok share this shape.
+pub fn responses_input_image(source: &CanonicalImageSource, detail: Option<&str>) -> Value {
+    let mut part = serde_json::json!({
+        "type": "input_image",
+        "image_url": source.as_image_url(),
+    });
+    if let Some(detail) = detail {
+        part["detail"] = serde_json::json!(detail);
+    }
+    part
 }
 
 // ---------------------------------------------------------------------------
@@ -723,6 +742,9 @@ fn tool_result_content(
                     }),
                     "image" => blocks.push(CanonicalBlock::Image {
                         source: anthropic_image_source(c, &loc)?,
+                        // Anthropic has no image detail field. Ignore any
+                        // member the client sent. Do not store or reject it.
+                        detail: None,
                         cache: parse_block_cache_control(c, &loc)?,
                     }),
                     other => {
@@ -879,6 +901,7 @@ fn rewrite_tool_history(msgs: Vec<RawMsg>) -> Result<Vec<CanonicalMessage>, Anth
                         RawBlock::Image { source, cache } => {
                             trailing.push(CanonicalBlock::Image {
                                 source: source.clone(),
+                                detail: None,
                                 cache: cache.clone(),
                             });
                         }
@@ -928,6 +951,7 @@ fn rewrite_tool_history(msgs: Vec<RawMsg>) -> Result<Vec<CanonicalMessage>, Anth
                     RawBlock::Image { source, cache } => {
                         trailing.push(CanonicalBlock::Image {
                             source: source.clone(),
+                            detail: None,
                             cache: cache.clone(),
                         });
                     }
@@ -1978,6 +2002,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: "iVBORw0KGgo=".into(),
             },
+            detail: None,
             cache: None,
         };
         assert_eq!(
@@ -1997,6 +2022,7 @@ mod tests {
                         source: CanonicalImageSource::Url {
                             url: "https://example.com/p.png".into()
                         },
+                        detail: None,
                         cache: None,
                     },
                 ]),
@@ -2259,6 +2285,73 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_image_detail_is_ignored() {
+        // WHY: issue #67. Anthropic image blocks have no detail field. A
+        // detail member on a user image or a tool-result image is not stored,
+        // not rejected, and not turned into a canonical value.
+        let body = json!({
+            "model": "m",
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "image", "source": {
+                        "type": "url", "url": "https://example.com/a.png"
+                    }, "detail": "HIGH"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "abcd"
+                    }, "detail": null}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "shot", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png", "data": "zzzz"
+                        }, "detail": "original"}
+                    ]}
+                ]}
+            ]
+        });
+        let canon = anthropic_to_canonical(&body, "claude").expect("detail is ignored");
+        fn assert_absent(block: &CanonicalBlock) {
+            match block {
+                CanonicalBlock::Image { detail, .. } => assert_eq!(detail, &None),
+                CanonicalBlock::ToolResult {
+                    content: CanonicalContent::Blocks(blocks),
+                    ..
+                } => {
+                    for block in blocks {
+                        assert_absent(block);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut images = 0;
+        for message in &canon.messages {
+            let CanonicalContent::Blocks(blocks) = &message.content else {
+                continue;
+            };
+            for block in blocks {
+                if matches!(block, CanonicalBlock::Image { .. }) {
+                    images += 1;
+                }
+                if let CanonicalBlock::ToolResult { content, .. } = block
+                    && let CanonicalContent::Blocks(inner) = content
+                {
+                    images += inner
+                        .iter()
+                        .filter(|block| matches!(block, CanonicalBlock::Image { .. }))
+                        .count();
+                }
+                assert_absent(block);
+            }
+        }
+        assert_eq!(images, 3, "user images and the tool image must survive");
+    }
+
+    #[test]
     fn document_block_rejected() {
         let body = json!({
             "model": "m",
@@ -2298,6 +2391,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: "AAAA".into(),
             },
+            detail: None,
             cache: None,
         };
         let image_part = json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"});

@@ -1101,11 +1101,8 @@ fn to_xai_chat_request(
                                 }));
                             }
                         }
-                        CanonicalBlock::Image { source, .. } => {
-                            content_parts.push(json!({
-                                "type": "image_url",
-                                "image_url": { "url": source.as_image_url() },
-                            }));
+                        CanonicalBlock::Image { source, detail, .. } => {
+                            content_parts.push(xai_chat_image_part(source, detail.as_deref()));
                         }
                         CanonicalBlock::File { .. } => {
                             return Err(ProviderError::BadRequest("Grok Chat does not support file parts; use a Grok Responses model with file_url or file_id".into()));
@@ -1290,7 +1287,7 @@ fn xai_tool_message_content(
         .into_iter()
         .map(|part| match part {
             ToolResultPart::Text(text) => repl.apply_prompt(&text),
-            ToolResultPart::Image(source) => images.push(tool_use_id, source),
+            ToolResultPart::Image { source, detail } => images.push(tool_use_id, source, detail),
         })
         .collect::<Vec<_>>()
         .join("\n"))
@@ -1311,15 +1308,17 @@ struct HoistedToolImages {
 
 impl HoistedToolImages {
     /// Queue one image and return the placeholder for its tool message.
-    fn push(&mut self, tool_use_id: &str, source: &CanonicalImageSource) -> String {
+    fn push(
+        &mut self,
+        tool_use_id: &str,
+        source: &CanonicalImageSource,
+        detail: Option<&str>,
+    ) -> String {
         self.count += 1;
         let label = format!("image {} from tool call {tool_use_id}", self.count);
         self.parts
             .push(json!({ "type": "text", "text": format!("[{label}]") }));
-        self.parts.push(json!({
-            "type": "image_url",
-            "image_url": { "url": source.as_image_url() },
-        }));
+        self.parts.push(xai_chat_image_part(source, detail));
         format!("[{label}: see next user message]")
     }
 
@@ -1345,6 +1344,20 @@ fn apply_grok_prompt_cache_key(body: &mut Value, req: &CanonicalRequest) {
 
 fn is_image_part(value: &Value) -> bool {
     value.get("type").and_then(|v| v.as_str()) == Some("image_url")
+}
+
+/// Chat Completions image part. `detail` sits inside `image_url` and is
+/// omitted when absent, so explicit `auto` stays distinct from a missing field.
+fn xai_chat_image_part(source: &CanonicalImageSource, detail: Option<&str>) -> Value {
+    let mut image_url = serde_json::Map::new();
+    image_url.insert("url".into(), json!(source.as_image_url()));
+    if let Some(detail) = detail {
+        image_url.insert("detail".into(), json!(detail));
+    }
+    json!({
+        "type": "image_url",
+        "image_url": image_url,
+    })
 }
 
 pub fn grok_extra_allowed(key: &str) -> bool {
@@ -1571,12 +1584,12 @@ fn append_grok_responses_items(
                             content_parts.push(json!({ "type": "input_text", "text": t }));
                         }
                     }
-                    CanonicalBlock::Image { source, .. } => {
+                    CanonicalBlock::Image { source, detail, .. } => {
                         has_image = true;
-                        content_parts.push(json!({
-                            "type": "input_image",
-                            "image_url": source.as_image_url(),
-                        }));
+                        content_parts.push(omni_common::responses_input_image(
+                            source,
+                            detail.as_deref(),
+                        ));
                     }
                     CanonicalBlock::File {
                         source,
@@ -2678,6 +2691,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: data.into(),
             },
+            detail: None,
             cache: None,
         };
         let calls = |ids: &[&str], text: Option<&str>| CanonicalMessage {
@@ -2727,6 +2741,7 @@ mod tests {
                         source: omni_core::CanonicalImageSource::Url {
                             url: "https://example.com/b.png".into(),
                         },
+                        detail: None,
                         cache: None,
                     }]),
                     true,
@@ -2928,6 +2943,7 @@ mod tests {
                         source: omni_core::CanonicalImageSource::Url {
                             url: "https://example.com/a.png".into(),
                         },
+                        detail: None,
                         cache: None,
                     },
                     CanonicalBlock::Image {
@@ -2935,6 +2951,7 @@ mod tests {
                             media_type: "image/png".into(),
                             data: "abcd".into(),
                         },
+                        detail: None,
                         cache: None,
                     },
                 ]),
@@ -2947,6 +2964,113 @@ mod tests {
         assert_eq!(content[0]["text"], "look");
         assert_eq!(content[1]["image_url"]["url"], "https://example.com/a.png");
         assert_eq!(content[2]["image_url"]["url"], "data:image/png;base64,abcd");
+        assert!(content[1]["image_url"].get("detail").is_none());
+    }
+
+    #[test]
+    fn grok_image_detail_is_forwarded_on_responses_chat_and_hoist() {
+        // WHY: issue #67. Custom Grok Chat nests detail inside image_url,
+        // including the tool-image hoist. Grok Responses uses the same
+        // input_image shape as Codex. Absent detail is omitted. The four
+        // values are copied unchanged.
+        let chat_image = |detail: Option<&str>, url: &str| {
+            let mut image = json!({"url": url});
+            if let Some(detail) = detail {
+                image["detail"] = json!(detail);
+            }
+            image
+        };
+        let responses_image = |detail: Option<&str>, url: &str| {
+            let mut part = json!({"type": "input_image", "image_url": url});
+            if let Some(detail) = detail {
+                part["detail"] = json!(detail);
+            }
+            part
+        };
+        // Different values on the two images. A writer that copies the user
+        // image's detail onto the tool-result image fails this check.
+        for (user_detail, tool_detail) in [
+            (None, Some("original")),
+            (Some("low"), Some("high")),
+            (Some("auto"), None),
+            (Some("high"), Some("low")),
+            (Some("original"), Some("auto")),
+        ] {
+            let chat: omni_common::ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "grok-4.7",
+                "messages": [
+                    {"role": "user", "content": [{"type": "image_url", "image_url": chat_image(user_detail, "https://example.com/user.png")}]},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+                    ]},
+                    {"role": "tool", "tool_call_id": "c1", "content": [
+                        {"type": "image_url", "image_url": chat_image(tool_detail, "https://example.com/tool.png")}
+                    ]}
+                ]
+            }))
+            .unwrap();
+            let canon = omni_common::to_canonical(&chat).unwrap();
+            let chat_body = to_xai_chat_request(&canon, &empty_repl(), GROK_CATALOG).unwrap();
+            let user = &chat_body["messages"][0]["content"][0];
+            assert_eq!(user["type"], "image_url");
+            assert_eq!(user["image_url"]["url"], "https://example.com/user.png");
+            let hoisted = chat_body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| {
+                    message["role"] == "user"
+                        && message["content"].is_array()
+                        && message["content"].as_array().unwrap().len() > 1
+                })
+                .expect("hoisted tool image");
+            let hoisted_image = hoisted["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|part| part["type"] == "image_url")
+                .expect("hoisted image part");
+            assert_eq!(
+                hoisted_image["image_url"]["url"],
+                "https://example.com/tool.png"
+            );
+            match user_detail {
+                Some(detail) => assert_eq!(user["image_url"]["detail"], detail),
+                None => assert!(user["image_url"].get("detail").is_none()),
+            }
+            match tool_detail {
+                Some(detail) => assert_eq!(hoisted_image["image_url"]["detail"], detail),
+                None => assert!(hoisted_image["image_url"].get("detail").is_none()),
+            }
+
+            let responses: omni_common::ResponsesRequest = serde_json::from_value(json!({
+                "model": "grok-4.7",
+                "input": [
+                    {"role": "user", "content": [responses_image(user_detail, "https://example.com/user.png")]},
+                    {"type": "function_call", "call_id": "c1", "name": "shot", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": [
+                        responses_image(tool_detail, "https://example.com/tool.png")
+                    ]}
+                ]
+            }))
+            .unwrap();
+            let canon = omni_common::responses_to_canonical(&responses).unwrap();
+            let body = to_grok_responses_request(&canon, GROK_CATALOG, false).unwrap();
+            let user = &body["input"][0]["content"][0];
+            let tool = &body["input"][2]["output"][0];
+            assert_eq!(user["type"], "input_image");
+            assert_eq!(tool["type"], "input_image");
+            assert_eq!(user["image_url"], "https://example.com/user.png");
+            assert_eq!(tool["image_url"], "https://example.com/tool.png");
+            match user_detail {
+                Some(detail) => assert_eq!(user["detail"], detail),
+                None => assert!(user.get("detail").is_none()),
+            }
+            match tool_detail {
+                Some(detail) => assert_eq!(tool["detail"], detail),
+                None => assert!(tool.get("detail").is_none()),
+            }
+        }
     }
 
     #[test]
@@ -5736,6 +5860,7 @@ mod tests {
                                     media_type: "image/png".into(),
                                     data: "iVBORw0KGgo=".into(),
                                 },
+                                detail: None,
                                 cache: None,
                             },
                         ]),

@@ -589,8 +589,10 @@ fn responses_content_to_canonical(
                         let image_url = part.image_url.as_deref().ok_or_else(|| {
                             "input_image content part missing image_url".to_string()
                         })?;
+                        let detail = omni_core::parse_image_detail(part.detail.as_deref())?;
                         blocks.push(CanonicalBlock::Image {
                             source: CanonicalImageSource::from_image_url(image_url)?,
+                            detail,
                             cache,
                         });
                         has_media = true;
@@ -2150,9 +2152,108 @@ mod tests {
                         media_type: "image/png".into(),
                         data: "iVBORw0KGgo=".into(),
                     },
+                    detail: Some("auto".into()),
                     cache: None,
                 },
             ])
+        );
+    }
+
+    #[test]
+    fn responses_image_detail_accepts_four_values_and_rejects_bad_strings() {
+        // WHY: issue #67. Responses stores image detail on user images and on
+        // function_call_output images. Absent stays distinct from explicit
+        // auto. File detail is a different check and still rejects original.
+        fn image_detail(content: &omni_core::CanonicalContent) -> Option<String> {
+            let omni_core::CanonicalContent::Blocks(blocks) = content else {
+                panic!("image must stay a block");
+            };
+            match &blocks[0] {
+                omni_core::CanonicalBlock::Image { detail, .. } => detail.clone(),
+                omni_core::CanonicalBlock::ToolResult { content, .. } => image_detail(content),
+                other => panic!("expected image, got {other:?}"),
+            }
+        }
+        for value in ["auto", "low", "high", "original"] {
+            let user = parse(&format!(
+                r#"{{"model":"m","input":[{{"role":"user","content":[
+                    {{"type":"input_image","image_url":"https://example.com/a.png","detail":"{value}"}}
+                ]}}]}}"#
+            ));
+            let canon = responses_to_canonical(&user).unwrap();
+            assert_eq!(
+                image_detail(&canon.messages[0].content).as_deref(),
+                Some(value)
+            );
+            let tool = parse(&format!(
+                r#"{{"model":"m","input":[
+                    {{"type":"function_call_output","call_id":"c1","output":[
+                        {{"type":"input_image","image_url":"https://example.com/a.png","detail":"{value}"}}
+                    ]}}
+                ]}}"#
+            ));
+            let canon = responses_to_canonical(&tool).unwrap();
+            assert_eq!(
+                image_detail(&canon.messages[0].content).as_deref(),
+                Some(value)
+            );
+        }
+        let absent = parse(
+            r#"{"model":"m","input":[{"role":"user","content":[
+                {"type":"input_image","image_url":"https://example.com/a.png"}
+            ]}]}"#,
+        );
+        let null = parse(
+            r#"{"model":"m","input":[{"role":"user","content":[
+                {"type":"input_image","image_url":"https://example.com/a.png","detail":null}
+            ]}]}"#,
+        );
+        assert_eq!(
+            image_detail(&responses_to_canonical(&absent).unwrap().messages[0].content),
+            None
+        );
+        assert_eq!(
+            image_detail(&responses_to_canonical(&null).unwrap().messages[0].content),
+            None
+        );
+        for bad in ["", "HIGH", "ultra", "Auto"] {
+            let req = parse(&format!(
+                r#"{{"model":"m","input":[{{"role":"user","content":[
+                    {{"type":"input_image","image_url":"https://example.com/a.png","detail":"{bad}"}}
+                ]}}]}}"#
+            ));
+            let err = responses_to_canonical(&req).expect_err("bad image detail");
+            assert!(err.starts_with("unsupported image detail:"), "{bad}: {err}");
+        }
+        let err = serde_json::from_str::<ResponsesRequest>(
+            r#"{"model":"m","input":[{"role":"user","content":[
+                {"type":"input_image","image_url":"https://example.com/a.png","detail":1}
+            ]}]}"#,
+        )
+        .expect_err("non-string detail");
+        assert!(
+            !err.to_string().contains("unsupported image detail"),
+            "{err}"
+        );
+        let file = parse(
+            r#"{"model":"m","input":[{"role":"user","content":[
+                {"type":"input_file","file_id":"file-1","detail":"original"}
+            ]}]}"#,
+        );
+        let err = responses_to_canonical(&file).expect_err("file original");
+        assert!(err.contains("input_file detail"), "{err}");
+        assert!(!err.contains("unsupported image detail"), "{err}");
+        let file = parse(
+            r#"{"model":"m","input":[{"role":"user","content":[
+                {"type":"input_file","file_id":"file-1","detail":"high"}
+            ]}]}"#,
+        );
+        let canon = responses_to_canonical(&file).unwrap();
+        let omni_core::CanonicalContent::Blocks(blocks) = &canon.messages[0].content else {
+            panic!("file must stay a block");
+        };
+        assert!(
+            matches!(&blocks[0], omni_core::CanonicalBlock::File { detail: Some(detail), .. } if detail == "high")
         );
     }
 
@@ -2203,6 +2304,10 @@ mod tests {
             ),
             (
                 r#"{"type":"input_file","file_id":"file-1","detail":"ultra"}"#,
+                "detail",
+            ),
+            (
+                r#"{"type":"input_file","file_id":"file-1","detail":"original"}"#,
                 "detail",
             ),
         ] {

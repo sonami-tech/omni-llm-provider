@@ -83,8 +83,14 @@ pub enum CanonicalBlock {
         cache: Option<CanonicalCacheMark>,
     },
     /// Image input ordered with surrounding text.
+    ///
+    /// `detail` is absent or one of `auto`, `low`, `high`, `original`.
+    /// Absent stays distinct from explicit `auto`. Chat Completions and
+    /// Responses validate the string. Anthropic image blocks do not set it.
     Image {
         source: CanonicalImageSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache: Option<CanonicalCacheMark>,
     },
@@ -176,6 +182,20 @@ impl CanonicalImageSource {
                 format!("data:{media_type};base64,{data}")
             }
         }
+    }
+}
+
+/// Image `detail` accepted on Chat Completions and Responses.
+///
+/// `None` is absent and is not the same as explicit `auto`. Empty, unknown,
+/// and wrong-case strings fail. Callers pass `None` for JSON null and for a
+/// missing field. A non-string never reaches this function: the JSON body
+/// parser rejects it first.
+pub fn parse_image_detail(value: Option<&str>) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(value @ ("auto" | "low" | "high" | "original")) => Ok(Some(value.to_string())),
+        Some(value) => Err(format!("unsupported image detail: {value}")),
     }
 }
 
@@ -283,11 +303,16 @@ impl CanonicalContent {
                     mark = cache.or(mark);
                     parts.push(CanonicalBlock::Text { text, cache: None });
                 }
-                CanonicalBlock::Image { source, cache } => {
+                CanonicalBlock::Image {
+                    source,
+                    detail,
+                    cache,
+                } => {
                     mark = cache.or(mark);
                     has_image = true;
                     parts.push(CanonicalBlock::Image {
                         source,
+                        detail,
                         cache: None,
                     });
                 }
@@ -1076,6 +1101,7 @@ mod tests {
             CanonicalBlock::Image {
                 source: CanonicalImageSource::from_image_url("data:image/png;base64,aGVsbG8=")
                     .unwrap(),
+                detail: None,
                 cache: None,
             },
             CanonicalBlock::Text {
@@ -1124,12 +1150,13 @@ mod tests {
         assert_eq!(content, CanonicalContent::Text("a\n\nb".into()));
         assert_eq!(mark, Some(CanonicalCacheMark::breakpoint()));
 
-        // With an image: order kept, empty text dropped, no inner mark, and
-        // the last inner mark wins.
+        // With an image: order kept, detail stays, empty text dropped, no
+        // inner mark, and the last inner mark wins.
         let (content, mark) = CanonicalContent::Blocks(vec![
             text("", None),
             CanonicalBlock::Image {
                 source: image.clone(),
+                detail: Some("low".into()),
                 cache: Some(CanonicalCacheMark::breakpoint()),
             },
             text("after", Some(one_hour.clone())),
@@ -1141,6 +1168,7 @@ mod tests {
             CanonicalContent::Blocks(vec![
                 CanonicalBlock::Image {
                     source: image,
+                    detail: Some("low".into()),
                     cache: None
                 },
                 text("after", None),

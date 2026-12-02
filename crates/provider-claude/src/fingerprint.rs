@@ -397,6 +397,9 @@ pub struct RequestContext {
     /// Forced tool choice kind that preparation sent as `auto`. The upstream
     /// client reports it once the request is built and about to be sent.
     pub relaxed_tool_choice: Option<&'static str>,
+    /// Explicit image `detail` (`low`, `high`, or `original`) omitted from
+    /// the Claude body. Reported once the request is about to be sent.
+    pub dropped_image_detail: bool,
 }
 
 impl RequestContext {
@@ -408,11 +411,17 @@ impl RequestContext {
             kind: RequestKind::Reply,
             model: None,
             relaxed_tool_choice: None,
+            dropped_image_detail: false,
         }
     }
 
     pub fn with_relaxed_tool_choice(mut self, kind: Option<&'static str>) -> Self {
         self.relaxed_tool_choice = kind;
+        self
+    }
+
+    pub fn with_dropped_image_detail(mut self, dropped: bool) -> Self {
+        self.dropped_image_detail = dropped;
         self
     }
 

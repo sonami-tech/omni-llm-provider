@@ -90,6 +90,17 @@ transport errors after the send attempt.
 A required call becomes optional: the model may answer without a tool. See
 the Tool choice section in `docs/compatibility-matrix.md`.
 
+## Image detail
+
+Chat Completions and Responses may set image `detail` to `auto`, `low`,
+`high`, or `original`, or leave it absent. Claude receives the image and omits
+`detail`. Explicit `low`, `high`, or `original` sets
+`x-omni-dropped: image.detail` and logs one warning with the model and the
+route, on success, on an upstream error after the send attempt, and on a
+stream. Explicit `auto` and an absent value record nothing. A local HTTP 400
+records nothing. Native `/v1/messages` image `detail` is ignored, including on
+`/v1/messages/count_tokens`.
+
 ## Provider Extras
 
 Claude's OpenAI-compatible path has no provider extras passthrough today.

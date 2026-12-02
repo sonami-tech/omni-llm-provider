@@ -2109,16 +2109,17 @@ fn append_message_items(
                             ));
                         }
                     }
-                    CanonicalBlock::Image { source, cache } => {
+                    CanonicalBlock::Image {
+                        source,
+                        detail,
+                        cache,
+                    } => {
                         has_image = true;
                         if cache.is_some() {
                             has_breakpoint = true;
                         }
                         content_parts.push(openai_breakpoint_part(
-                            json!({
-                                "type": "input_image",
-                                "image_url": source.as_image_url(),
-                            }),
+                            omni_common::responses_input_image(source, detail.as_deref()),
                             cache.as_ref(),
                         ));
                     }
@@ -4134,6 +4135,7 @@ requires_openai_auth = false
                         source: omni_core::CanonicalImageSource::Url {
                             url: "https://example.com/a.png".into(),
                         },
+                        detail: None,
                         cache: None,
                     },
                     CanonicalBlock::Image {
@@ -4141,6 +4143,7 @@ requires_openai_auth = false
                             media_type: "image/png".into(),
                             data: "abcd".into(),
                         },
+                        detail: None,
                         cache: None,
                     },
                 ]),
@@ -4154,6 +4157,80 @@ requires_openai_auth = false
         assert_eq!(content[1]["type"], "input_image");
         assert_eq!(content[1]["image_url"], "https://example.com/a.png");
         assert_eq!(content[2]["image_url"], "data:image/png;base64,abcd");
+        assert!(content[1].get("detail").is_none());
+    }
+
+    #[test]
+    fn codex_image_detail_is_forwarded_on_rest_and_websocket() {
+        // WHY: issue #67. REST and the ChatGPT WebSocket frame share the image
+        // part. Absent detail is omitted. auto, low, high, and original are
+        // copied unchanged on user images and tool-result images.
+        let image = |detail: Option<&str>, url: &str| {
+            let mut image = json!({"url": url});
+            if let Some(detail) = detail {
+                image["detail"] = json!(detail);
+            }
+            image
+        };
+        // Different values on the two images. A writer that copies the user
+        // image's detail onto the tool-result image fails this check.
+        for (user_detail, tool_detail) in [
+            (None, Some("original")),
+            (Some("low"), Some("high")),
+            (Some("auto"), None),
+            (Some("high"), Some("low")),
+            (Some("original"), Some("auto")),
+        ] {
+            let chat: omni_common::ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "gpt-5.5",
+                "messages": [
+                    {"role": "user", "content": [{"type": "image_url", "image_url": image(user_detail, "https://example.com/user.png")}]},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}
+                    ]},
+                    {"role": "tool", "tool_call_id": "c1", "content": [
+                        {"type": "image_url", "image_url": image(tool_detail, "https://example.com/tool.png")}
+                    ]}
+                ]
+            }))
+            .unwrap();
+            let canon = omni_common::to_canonical(&chat).unwrap();
+            let rest = codex_responses_body(&canon, false).unwrap();
+            let ws = codex_response_create_body(&canon).unwrap();
+            assert_eq!(
+                rest["input"], ws["input"],
+                "{user_detail:?}/{tool_detail:?}"
+            );
+            let user = &rest["input"][0]["content"][0];
+            let tool = &rest["input"][2]["output"][0];
+            assert_eq!(user["type"], "input_image");
+            assert_eq!(tool["type"], "input_image");
+            assert_eq!(user["image_url"], "https://example.com/user.png");
+            assert_eq!(tool["image_url"], "https://example.com/tool.png");
+            match user_detail {
+                Some(detail) => assert_eq!(user["detail"], detail),
+                None => assert!(user.get("detail").is_none()),
+            }
+            match tool_detail {
+                Some(detail) => assert_eq!(tool["detail"], detail),
+                None => assert!(tool.get("detail").is_none()),
+            }
+        }
+        let req: omni_common::ResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-5.5",
+            "input": [
+                {"type": "function_call", "call_id": "c1", "name": "shot", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": [
+                    {"type": "input_image", "image_url": "https://example.com/b.png", "detail": "original"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let canon = omni_common::responses_to_canonical(&req).unwrap();
+        let rest = codex_responses_body(&canon, false).unwrap();
+        let ws = codex_response_create_body(&canon).unwrap();
+        assert_eq!(rest["input"], ws["input"]);
+        assert_eq!(rest["input"][1]["output"][0]["detail"], "original");
     }
 
     #[test]

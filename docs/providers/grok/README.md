@@ -89,6 +89,13 @@ CLI Responses builders carry the control.
 Streaming and non-streaming paths share these mappings. Offline tests prove
 serialization only; actual CLI acceptance of explicit true/false is unverified.
 
+## Image detail
+
+Chat Completions and Responses image `detail` is absent or exactly `auto`,
+`low`, `high`, or `original`. Grok Responses and custom Grok Chat forward
+those four values unchanged and omit an absent value. A Chat tool-result
+image keeps `detail` on the hoisted `image_url` part.
+
 ## Provider Extras
 
 Grok accepts these provider extras on OpenAI-compatible inbound surfaces:

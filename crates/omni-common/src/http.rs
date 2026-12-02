@@ -108,6 +108,10 @@ pub struct ChatContentPart {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatImageUrl {
     pub url: String,
+    /// Absent or explicit `auto|low|high|original`. JSON null is absent.
+    /// A non-string fails in the JSON body parser and is not remapped here.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -682,14 +686,13 @@ fn chat_content_to_canonical(
                         cache,
                     }),
                     "image_url" => {
-                        let url = part
-                            .image_url
-                            .as_ref()
-                            .ok_or_else(|| "image_url content part missing image_url".to_string())?
-                            .url
-                            .as_str();
+                        let image = part.image_url.as_ref().ok_or_else(|| {
+                            "image_url content part missing image_url".to_string()
+                        })?;
+                        let detail = omni_core::parse_image_detail(image.detail.as_deref())?;
                         blocks.push(CanonicalBlock::Image {
-                            source: CanonicalImageSource::from_image_url(url)?,
+                            source: CanonicalImageSource::from_image_url(&image.url)?,
+                            detail,
                             cache,
                         });
                         has_media = true;
@@ -1876,17 +1879,97 @@ mod tests {
                         media_type: "image/png".into(),
                         data: "iVBORw0KGgo=".into(),
                     },
+                    detail: Some("high".into()),
                     cache: None,
                 },
                 CanonicalBlock::Image {
                     source: CanonicalImageSource::Url {
                         url: "https://example.com/b.png".into(),
                     },
+                    detail: None,
                     cache: None,
                 },
             ])
         );
         assert!(cache.is_some(), "the part breakpoint must not be lost");
+    }
+
+    #[test]
+    fn chat_image_detail_accepts_four_values_and_rejects_bad_strings() {
+        // WHY: issue #67. Chat stores image detail on user images and on
+        // tool-result images. Absent stays distinct from explicit auto. Empty,
+        // unknown, and wrong-case strings fail in to_canonical. A non-string
+        // stays a JSON type error and is not remapped to that message.
+        fn user_detail(canon: &omni_core::CanonicalRequest) -> Option<String> {
+            let omni_core::CanonicalContent::Blocks(blocks) = &canon.messages[0].content else {
+                panic!("image must stay a block");
+            };
+            let omni_core::CanonicalBlock::Image { detail, .. } = &blocks[0] else {
+                panic!("expected image, got {:?}", blocks[0]);
+            };
+            detail.clone()
+        }
+        for value in ["auto", "low", "high", "original"] {
+            let req = req_from_json(&format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":[
+                    {{"type":"image_url","image_url":{{"url":"https://example.com/a.png","detail":"{value}"}}}}
+                ]}}]}}"#
+            ));
+            assert_eq!(
+                user_detail(&to_canonical(&req).unwrap()).as_deref(),
+                Some(value)
+            );
+            let tool = req_from_json(&format!(
+                r#"{{"model":"m","messages":[{{"role":"tool","tool_call_id":"c1","content":[
+                    {{"type":"image_url","image_url":{{"url":"https://example.com/a.png","detail":"{value}"}}}}
+                ]}}]}}"#
+            ));
+            let canon = to_canonical(&tool).unwrap();
+            let omni_core::CanonicalContent::Blocks(blocks) = &canon.messages[0].content else {
+                panic!("tool image must stay a block");
+            };
+            let omni_core::CanonicalBlock::ToolResult { content, .. } = &blocks[0] else {
+                panic!("expected tool result");
+            };
+            let omni_core::CanonicalContent::Blocks(inner) = content else {
+                panic!("tool image content");
+            };
+            let omni_core::CanonicalBlock::Image { detail, .. } = &inner[0] else {
+                panic!("expected tool image");
+            };
+            assert_eq!(detail.as_deref(), Some(value), "{value}");
+        }
+        let absent = req_from_json(
+            r#"{"model":"m","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}
+            ]}]}"#,
+        );
+        let null = req_from_json(
+            r#"{"model":"m","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":null}}
+            ]}]}"#,
+        );
+        assert_eq!(user_detail(&to_canonical(&absent).unwrap()), None);
+        assert_eq!(user_detail(&to_canonical(&null).unwrap()), None);
+        for bad in ["", "HIGH", "ultra", "Auto"] {
+            let req = req_from_json(&format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":[
+                    {{"type":"image_url","image_url":{{"url":"https://example.com/a.png","detail":"{bad}"}}}}
+                ]}}]}}"#
+            ));
+            let err = to_canonical(&req).expect_err("bad image detail");
+            assert!(err.starts_with("unsupported image detail:"), "{bad}: {err}");
+        }
+        let err = serde_json::from_str::<ChatCompletionRequest>(
+            r#"{"model":"m","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.com/a.png","detail":1}}
+            ]}]}"#,
+        )
+        .expect_err("non-string detail");
+        assert!(
+            !err.to_string().contains("unsupported image detail"),
+            "{err}"
+        );
     }
 
     #[test]

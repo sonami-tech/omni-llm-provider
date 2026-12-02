@@ -4,6 +4,8 @@
 //! - The Codex ChatGPT WebSocket path drops a caller output cap.
 //! - The Claude provider relaxes a forced tool choice (`any` / `tool`) to
 //!   `auto`, because current Claude models reject forced choices.
+//! - The Claude provider omits image `detail`. Explicit `low`, `high`, or
+//!   `original` is reported. Explicit `auto` and an absent value are not.
 //!
 //! The provider records the note on the same task as the HTTP handler, just
 //! before it sends the request upstream. A task-local carries it to that
@@ -17,6 +19,8 @@ pub const DROPPED_OUTPUT_CAP_HEADER: &str = "x-omni-dropped";
 pub const DROPPED_OUTPUT_CAP_HEADER_VALUE: &str = "max_output_tokens";
 /// `x-omni-dropped` token for a forced tool choice sent as `auto`.
 pub const DROPPED_TOOL_CHOICE_HEADER_VALUE: &str = "tool_choice";
+/// `x-omni-dropped` token for image `detail` omitted on Claude.
+pub const DROPPED_IMAGE_DETAIL_HEADER_VALUE: &str = "image.detail";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DroppedOutputCap {
@@ -34,10 +38,18 @@ pub struct RelaxedToolChoice {
     pub kind: &'static str,
 }
 
+/// Image `detail` omitted on a Claude request. One note per request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedImageDetail {
+    pub model: String,
+    pub route: &'static str,
+}
+
 struct InboundRequest {
     route: &'static str,
     dropped: Option<RecordedDrop>,
     tool_choice: Option<RecordedToolChoice>,
+    image_detail: Option<RecordedImageDetail>,
 }
 
 struct RecordedDrop {
@@ -48,6 +60,10 @@ struct RecordedDrop {
 struct RecordedToolChoice {
     model: String,
     kind: &'static str,
+}
+
+struct RecordedImageDetail {
+    model: String,
 }
 
 tokio::task_local! {
@@ -65,6 +81,7 @@ where
                 route,
                 dropped: None,
                 tool_choice: None,
+                image_detail: None,
             }),
             fut,
         )
@@ -135,6 +152,46 @@ pub fn note_relaxed_tool_choice(model: &str, kind: &'static str) {
     }
 }
 
+/// Record that this Claude request omitted explicit image `detail`
+/// (`low`, `high`, or `original`).
+///
+/// Call it only when the request is about to go upstream, so requests that
+/// fail locally do not report it. The first value wins, so one request logs
+/// one warning. Outside an inbound scope the header cannot be set; that is
+/// logged as an error.
+pub fn note_dropped_image_detail(model: &str) {
+    let recorded = INBOUND_REQUEST.try_with(|note| {
+        let mut note = note.borrow_mut();
+        if note.image_detail.is_none() {
+            note.image_detail = Some(RecordedImageDetail {
+                model: model.to_string(),
+            });
+        }
+    });
+    if recorded.is_err() {
+        tracing::error!(
+            %model,
+            "dropped image detail with no inbound request scope; response header was not recorded"
+        );
+    }
+}
+
+/// Image `detail` omitted on this inbound request, if any.
+pub fn dropped_image_detail() -> Option<DroppedImageDetail> {
+    INBOUND_REQUEST
+        .try_with(|note| {
+            let note = note.borrow();
+            note.image_detail
+                .as_ref()
+                .map(|dropped| DroppedImageDetail {
+                    model: dropped.model.clone(),
+                    route: note.route,
+                })
+        })
+        .ok()
+        .flatten()
+}
+
 /// The forced tool choice relaxed on this inbound request, if any.
 pub fn relaxed_tool_choice() -> Option<RelaxedToolChoice> {
     INBOUND_REQUEST
@@ -190,5 +247,27 @@ mod tests {
         .await;
         assert_eq!(cap.map(|cap| cap.requested), Some(5));
         assert_eq!(relaxed.map(|relaxed| relaxed.kind), Some("any"));
+    }
+
+    #[tokio::test]
+    async fn image_detail_note_is_once_per_request() {
+        assert_eq!(dropped_image_detail(), None);
+        let seen = with_inbound_route("/v1/chat/completions", async {
+            note_dropped_image_detail("claude-sonnet-5-5");
+            note_dropped_image_detail("other");
+            note_relaxed_tool_choice("claude-sonnet-5-5", "any");
+            (dropped_image_detail(), relaxed_tool_choice())
+        })
+        .await;
+        assert_eq!(
+            seen.0,
+            Some(DroppedImageDetail {
+                model: "claude-sonnet-5-5".into(),
+                route: "/v1/chat/completions",
+            })
+        );
+        assert_eq!(seen.1.map(|relaxed| relaxed.kind), Some("any"));
+        let next = with_inbound_route("/v1/responses", async { dropped_image_detail() }).await;
+        assert_eq!(next, None);
     }
 }

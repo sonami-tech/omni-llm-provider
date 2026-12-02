@@ -773,7 +773,11 @@ fn canonical_block_to_anthropic(
             is_error: if *is_error { Some(true) } else { None },
             cache_control: claude_cache_control(cache.as_ref(), request_ttl),
         },
-        CanonicalBlock::Image { source, cache } => ContentBlock::Image {
+        CanonicalBlock::Image {
+            source,
+            cache,
+            detail: _,
+        } => ContentBlock::Image {
             source: canonical_image_to_anthropic(source)?,
             cache_control: claude_cache_control(cache.as_ref(), request_ttl),
         },
@@ -1179,9 +1183,9 @@ fn map_stop_reason(reason: Option<&str>, has_tool_calls: bool) -> &'static str {
 /// post-identity, ready for finalize_body_json).
 /// Returns the MessagesRequest and the first-user text (for context if needed).
 ///
-/// This drops the relaxed tool choice kind. Send paths must use
-/// [`prepare_anthropic_request_reporting`] and pass the kind to
-/// `RequestContext::with_relaxed_tool_choice` so the client is told.
+/// This drops the relaxed tool choice kind and the image-detail loss flag.
+/// Send paths must use [`prepare_anthropic_request_reporting`] and pass both
+/// to `RequestContext` so the client is told.
 pub fn prepare_anthropic_request(
     canon: &CanonicalRequest,
     profile: &FingerprintProfile,
@@ -1190,18 +1194,20 @@ pub fn prepare_anthropic_request(
     supports_auto_cache: bool,
 ) -> Result<MessagesRequest, ProviderError> {
     prepare_anthropic_request_reporting(canon, profile, repl, inject_identity, supports_auto_cache)
-        .map(|(anth, _)| anth)
+        .map(|(anth, _, _)| anth)
 }
 
 /// [`prepare_anthropic_request`] plus the forced tool choice kind that
-/// [`relax_forced_tool_choice`] sent as `auto`, for the send path to report.
+/// [`relax_forced_tool_choice`] sent as `auto`, and whether explicit image
+/// `detail` (`low`, `high`, or `original`) was omitted. The send path reports
+/// both.
 pub fn prepare_anthropic_request_reporting(
     canon: &CanonicalRequest,
     profile: &FingerprintProfile,
     repl: &Replacements,
     inject_identity: bool,
     supports_auto_cache: bool,
-) -> Result<(MessagesRequest, Option<&'static str>), ProviderError> {
+) -> Result<(MessagesRequest, Option<&'static str>, bool), ProviderError> {
     let resolved = profile.resolve_model(&canon.model);
     // Door 1 applies prompt replacements during the canonical build (repl is
     // threaded into build_messages_request_from_canonical), so the shared tail
@@ -1264,7 +1270,29 @@ pub fn prepare_anthropic_request_reporting(
         anth.output_config = None;
     }
     let relaxed_tool_choice = relax_forced_tool_choice(&mut anth);
-    Ok((anth, relaxed_tool_choice))
+    Ok((anth, relaxed_tool_choice, request_drops_image_detail(canon)))
+}
+
+/// True when any canonical image, including a tool-result image, has explicit
+/// `low`, `high`, or `original`. Explicit `auto` and an absent value do not
+/// count: Claude chooses the size when `detail` is omitted.
+fn request_drops_image_detail(req: &CanonicalRequest) -> bool {
+    req.messages
+        .iter()
+        .any(|message| content_drops_image_detail(&message.content))
+}
+
+fn content_drops_image_detail(content: &CanonicalContent) -> bool {
+    let CanonicalContent::Blocks(blocks) = content else {
+        return false;
+    };
+    blocks.iter().any(|block| match block {
+        CanonicalBlock::Image { detail, .. } => {
+            matches!(detail.as_deref(), Some("low" | "high" | "original"))
+        }
+        CanonicalBlock::ToolResult { content, .. } => content_drops_image_detail(content),
+        _ => false,
+    })
 }
 
 /// Whether this model’s fingerprint pin exposes `output_config.effort`.
@@ -1842,6 +1870,7 @@ mod tests {
                         source: CanonicalImageSource::Url {
                             url: "https://example.com/a.png".into(),
                         },
+                        detail: None,
                         cache: None,
                     },
                     CanonicalBlock::Image {
@@ -1849,6 +1878,7 @@ mod tests {
                             media_type: "image/png".into(),
                             data: "abcd".into(),
                         },
+                        detail: None,
                         cache: None,
                     },
                 ]),
@@ -1870,6 +1900,129 @@ mod tests {
                 } if media_type == "image/png" && data == "abcd"));
             }
             other => panic!("expected blocks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claude_image_detail_is_omitted_and_lossy_values_are_flagged() {
+        // WHY: issue #67. Claude receives the image and never receives detail.
+        // Only explicit low, high, or original is a loss. auto and absent are
+        // not, including when the only such image is inside a tool result.
+        fn image(url: &str, detail: Option<&str>) -> CanonicalBlock {
+            CanonicalBlock::Image {
+                source: CanonicalImageSource::Url { url: url.into() },
+                detail: detail.map(str::to_string),
+                cache: None,
+            }
+        }
+        fn request(user: Option<&str>, tool: Option<&str>) -> CanonicalRequest {
+            CanonicalRequest {
+                model: "claude-sonnet-5-5".into(),
+                messages: vec![
+                    CanonicalMessage {
+                        role: "user".into(),
+                        content: CanonicalContent::Blocks(vec![image(
+                            "https://example.com/user.png",
+                            user,
+                        )]),
+                    },
+                    CanonicalMessage {
+                        role: "assistant".into(),
+                        content: CanonicalContent::Blocks(vec![CanonicalBlock::ToolUse {
+                            id: "t1".into(),
+                            name: "shot".into(),
+                            arguments: "{}".into(),
+                            cache: None,
+                        }]),
+                    },
+                    CanonicalMessage {
+                        role: "tool".into(),
+                        content: CanonicalContent::Blocks(vec![CanonicalBlock::ToolResult {
+                            tool_use_id: "t1".into(),
+                            content: CanonicalContent::Blocks(vec![image(
+                                "https://example.com/tool.png",
+                                tool,
+                            )]),
+                            is_error: false,
+                            cache: None,
+                        }]),
+                    },
+                ],
+                tools: Some(vec![CanonicalTool {
+                    name: "shot".into(),
+                    description: None,
+                    parameters: serde_json::json!({"type": "object"}),
+                    strict: false,
+                    cache: None,
+                }]),
+                ..Default::default()
+            }
+        }
+        fn has_detail_key(value: &Value) -> bool {
+            match value {
+                Value::Object(map) => {
+                    map.contains_key("detail") || map.values().any(has_detail_key)
+                }
+                Value::Array(items) => items.iter().any(has_detail_key),
+                _ => false,
+            }
+        }
+        fn image_source_urls(value: &Value) -> Vec<String> {
+            fn walk(value: &Value, urls: &mut Vec<String>) {
+                match value {
+                    Value::Object(map) => {
+                        if map.get("type").and_then(|kind| kind.as_str()) == Some("image") {
+                            if let Some(url) = map
+                                .get("source")
+                                .and_then(|source| source.get("url"))
+                                .and_then(|url| url.as_str())
+                            {
+                                urls.push(url.to_string());
+                            }
+                        }
+                        for child in map.values() {
+                            walk(child, urls);
+                        }
+                    }
+                    Value::Array(items) => {
+                        for child in items {
+                            walk(child, urls);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut urls = Vec::new();
+            walk(value, &mut urls);
+            urls
+        }
+        for (user, tool, lossy) in [
+            (None, None, false),
+            (Some("auto"), None, false),
+            (None, Some("auto"), false),
+            (Some("low"), None, true),
+            (None, Some("high"), true),
+            (Some("auto"), Some("original"), true),
+        ] {
+            let (anth, _, dropped) = prepare_anthropic_request_reporting(
+                &request(user, tool),
+                crate::fingerprint::default_profile(),
+                &Replacements::empty(),
+                false,
+                false,
+            )
+            .unwrap_or_else(|err| panic!("{user:?}/{tool:?}: {err}"));
+            let body = serde_json::to_value(&anth).unwrap();
+            assert!(!has_detail_key(&body), "{user:?}/{tool:?}: {body}");
+            assert_eq!(
+                image_source_urls(&body),
+                vec![
+                    "https://example.com/user.png".to_string(),
+                    "https://example.com/tool.png".to_string()
+                ],
+                "{user:?}/{tool:?}: image blocks missing: {body}"
+            );
+            assert_eq!(dropped, lossy, "{user:?}/{tool:?}");
         }
     }
 
@@ -2026,6 +2179,7 @@ mod tests {
                     source: CanonicalImageSource::Url {
                         url: "http://example.com/a.png".into(),
                     },
+                    detail: None,
                     cache: None,
                 }]),
             }],
@@ -2997,6 +3151,7 @@ mod tests {
                             media_type: "image/png".into(),
                             data: "iVBORw0KGgo=".into(),
                         },
+                        detail: None,
                         cache: None,
                     }]),
                     true,
@@ -3010,6 +3165,7 @@ mod tests {
                             source: CanonicalImageSource::Url {
                                 url: "https://example.com/p.png".into(),
                             },
+                            detail: None,
                             cache: None,
                         },
                     ]),
@@ -3261,6 +3417,7 @@ mod tests {
                         source: CanonicalImageSource::Url {
                             url: "https://example.com/x.png".into(),
                         },
+                        detail: None,
                         cache: None,
                     }]),
                 },
@@ -3543,7 +3700,7 @@ mod issue_63_tool_choice_tests {
     }
 
     fn wire(req: &CanonicalRequest) -> (Value, Option<&'static str>) {
-        let (anth, relaxed) = prepare_anthropic_request_reporting(
+        let (anth, relaxed, _dropped_image_detail) = prepare_anthropic_request_reporting(
             req,
             crate::fingerprint::default_profile(),
             &Replacements::empty(),

@@ -84,6 +84,13 @@ same body builder.
 Streaming and non-streaming paths share these mappings. Offline tests prove
 serialization only; actual CLI acceptance of explicit true/false is unverified.
 
+## Image detail
+
+Chat Completions and Responses image `detail` is absent or exactly `auto`,
+`low`, `high`, or `original`. REST and ChatGPT WebSocket share one body
+builder. Both forward those four values unchanged on `input_image`, including
+images inside tool results. An absent value omits the field.
+
 ## Provider Extras
 
 Codex accepts these provider extras on OpenAI-compatible inbound surfaces and

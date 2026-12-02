@@ -500,13 +500,14 @@ impl LlmProvider for ClaudeProvider {
         // Request-shaping failures (unrepresentable content, malformed tool args,
         // bad image URL, unsupported role, unsupported effort) are the client's
         // fault -> ProviderError::BadRequest (400), not 500.
-        let (anth_req, relaxed_tool_choice) = translate::prepare_anthropic_request_reporting(
-            &req,
-            self.profile,
-            &repl,
-            true, // always inject for the gate (callers that want --no-preamble use a different path)
-            self.supports_auto_cache(),
-        )?;
+        let (anth_req, relaxed_tool_choice, dropped_image_detail) =
+            translate::prepare_anthropic_request_reporting(
+                &req,
+                self.profile,
+                &repl,
+                true, // always inject for the gate (callers that want --no-preamble use a different path)
+                self.supports_auto_cache(),
+            )?;
 
         // 3. Convert the typed request into the JSON value that finalize serializes.
         let body_val = serde_json::to_value(&anth_req).map_err(|e| {
@@ -515,7 +516,8 @@ impl LlmProvider for ClaudeProvider {
 
         let ctx = RequestContext::new_reply()
             .with_model(anth_req.model.clone())
-            .with_relaxed_tool_choice(relaxed_tool_choice);
+            .with_relaxed_tool_choice(relaxed_tool_choice)
+            .with_dropped_image_detail(dropped_image_detail);
 
         // Fresh creds read for the default Claude Code path. Custom gateways
         // own auth and must not require or leak the local OAuth file.
@@ -567,13 +569,14 @@ impl LlmProvider for ClaudeProvider {
         // JSON value (the typed builder set Some(false)).
         let repl = Replacements::empty();
         // Request-shaping failures are client faults -> ProviderError::BadRequest.
-        let (anth_req, relaxed_tool_choice) = translate::prepare_anthropic_request_reporting(
-            &req,
-            self.profile,
-            &repl,
-            true,
-            self.supports_auto_cache(),
-        )?;
+        let (anth_req, relaxed_tool_choice, dropped_image_detail) =
+            translate::prepare_anthropic_request_reporting(
+                &req,
+                self.profile,
+                &repl,
+                true,
+                self.supports_auto_cache(),
+            )?;
         let mut body_val = serde_json::to_value(&anth_req).map_err(|e| {
             ProviderError::Other(anyhow::Error::msg(format!("anth serialize: {e}")))
         })?;
@@ -581,7 +584,8 @@ impl LlmProvider for ClaudeProvider {
 
         let ctx = RequestContext::new_reply()
             .with_model(anth_req.model.clone())
-            .with_relaxed_tool_choice(relaxed_tool_choice);
+            .with_relaxed_tool_choice(relaxed_tool_choice)
+            .with_dropped_image_detail(dropped_image_detail);
         // Owned copy for the (potentially long-lived) stream closure to tag the
         // trailing cache-usage log; `anth_req` is consumed by serialization above.
         let log_model = anth_req.model.clone();
@@ -1509,6 +1513,7 @@ mod tests {
                         source: omni_core::CanonicalImageSource::Url {
                             url: "https://example.com/x.png".into(),
                         },
+                        detail: None,
                         cache: None,
                     }]),
                 },
