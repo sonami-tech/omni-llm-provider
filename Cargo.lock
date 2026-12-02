@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "omni"
-version = "3.17.7"
+version = "3.17.8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1047,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "omni-common"
-version = "3.17.7"
+version = "3.17.8"
 dependencies = [
  "async-stream",
  "axum",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "omni-core"
-version = "3.17.7"
+version = "3.17.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "provider-claude"
-version = "3.17.7"
+version = "3.17.8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "provider-codex"
-version = "3.17.7"
+version = "3.17.8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "provider-grok"
-version = "3.17.7"
+version = "3.17.8"
 dependencies = [
  "anyhow",
  "async-stream",
