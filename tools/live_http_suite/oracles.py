@@ -7,6 +7,7 @@ pass/fail reasons. No network I/O. Unit tests exercise them hermetically.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
@@ -217,6 +218,13 @@ class AssembledChatStream:
     finish_reasons: list[str] = field(default_factory=list)
     saw_done: bool = False
     had_error_frame: bool = False
+    # True when a data payload follows the first data: [DONE]. A client that
+    # stops at [DONE] never sees that payload.
+    payload_after_done: bool = False
+    # True when a tool_calls delta is not a list, an entry is not an object,
+    # a later delta changes that index's id or name, or an argument fragment
+    # is not a string.
+    malformed_tool_delta: bool = False
 
     def ordered_tool_calls(self) -> list[AssembledToolCall]:
         return [self.tool_calls[i] for i in sorted(self.tool_calls)]
@@ -226,11 +234,15 @@ def assemble_chat_stream(events: Sequence[SseEvent]) -> AssembledChatStream:
     assembled = AssembledChatStream()
     for ev in events:
         data = ev.data.strip()
+        # An error event whose data is the [DONE] sentinel is still an error.
+        # Check the event name before the sentinel short-circuit.
+        if (ev.event or "").lower() == "error":
+            assembled.had_error_frame = True
         if data == "[DONE]":
             assembled.saw_done = True
             continue
-        if (ev.event or "").lower() == "error":
-            assembled.had_error_frame = True
+        if assembled.saw_done and data:
+            assembled.payload_after_done = True
         if not data:
             continue
         try:
@@ -256,11 +268,18 @@ def assemble_chat_stream(events: Sequence[SseEvent]) -> AssembledChatStream:
         content = delta.get("content")
         if isinstance(content, str):
             assembled.content += content
+        if "tool_calls" not in delta:
+            continue
         tcs = delta.get("tool_calls")
+        # null means this delta has no calls. A bare object is not a call list.
+        if tcs is None:
+            continue
         if not isinstance(tcs, list):
+            assembled.malformed_tool_delta = True
             continue
         for tc in tcs:
             if not isinstance(tc, dict):
+                assembled.malformed_tool_delta = True
                 continue
             idx = tc.get("index", 0)
             if not isinstance(idx, int):
@@ -269,15 +288,27 @@ def assemble_chat_stream(events: Sequence[SseEvent]) -> AssembledChatStream:
                 except (TypeError, ValueError):
                     idx = 0
             slot = assembled.tool_calls.setdefault(idx, AssembledToolCall(index=idx))
-            if isinstance(tc.get("id"), str) and tc["id"]:
-                slot.id = tc["id"]
+            new_id = tc.get("id")
+            if isinstance(new_id, str) and new_id:
+                if slot.id and slot.id != new_id:
+                    assembled.malformed_tool_delta = True
+                else:
+                    slot.id = new_id
             fn = tc.get("function") or {}
             if isinstance(fn, dict):
-                if isinstance(fn.get("name"), str) and fn["name"]:
-                    slot.name = fn["name"]
+                new_name = fn.get("name")
+                if isinstance(new_name, str) and new_name:
+                    if slot.name and slot.name != new_name:
+                        assembled.malformed_tool_delta = True
+                    else:
+                        slot.name = new_name
                 args = fn.get("arguments")
+                # null means this delta has no fragment. Any other non-string
+                # is not a fragment and must not be dropped.
                 if isinstance(args, str):
                     slot.arguments += args
+                elif args is not None:
+                    assembled.malformed_tool_delta = True
     return assembled
 
 
@@ -528,6 +559,62 @@ def oracle_final_text_contains_nonce(body: Any, nonce: str) -> OracleResult:
     return OracleResult.pass_("final text contains nonce")
 
 
+def _reject_json_constant(constant: str) -> Any:
+    raise json.JSONDecodeError(f"non-standard JSON constant {constant}", constant, 0)
+
+
+def _contains_nan(value: Any) -> bool:
+    """True when a parsed object still holds a NaN float.
+
+    Infinity is not included. A valid JSON number such as 1e400 becomes inf
+    in Python, and that value stays accepted.
+    """
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, dict):
+        return any(_contains_nan(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_nan(item) for item in value)
+    return False
+
+
+def _json_object_arguments(arguments: Any) -> OracleResult:
+    """Accept a JSON object, either a dict or a string that parses to one.
+
+    NaN and Infinity tokens are rejected. They are not JSON. A number that
+    Python turns into inf, such as 1e400, stays accepted.
+    """
+    if isinstance(arguments, dict):
+        parsed: Any = arguments
+    elif isinstance(arguments, str) and arguments:
+        try:
+            parsed = json.loads(arguments, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as e:
+            return OracleResult.fail(f"tool arguments not valid JSON: {e}")
+    else:
+        return OracleResult.fail("empty tool arguments")
+    if not isinstance(parsed, dict):
+        return OracleResult.fail(
+            f"tool arguments JSON is not an object: {type(parsed).__name__}"
+        )
+    if _contains_nan(parsed):
+        return OracleResult.fail("tool arguments JSON is not an object: NaN")
+    return OracleResult.pass_("tool arguments are a JSON object")
+
+
+def _stream_clean_done(assembled: AssembledChatStream) -> OracleResult | None:
+    """None when the stream has no error frame and ends at data: [DONE]."""
+    if assembled.had_error_frame or "error" in assembled.finish_reasons:
+        return OracleResult.fail(
+            "stream contains error frame (not a clean forced-tool path)"
+        )
+    if not assembled.saw_done:
+        return OracleResult.fail("chat stream missing data: [DONE] terminal sentinel")
+    if assembled.payload_after_done:
+        return OracleResult.fail("stream payload after data: [DONE]")
+    return None
+
+
 def oracle_stream_forced_tool(
     status: int,
     headers: Mapping[str, str],
@@ -535,7 +622,7 @@ def oracle_stream_forced_tool(
     *,
     expected_name: str,
 ) -> OracleResult:
-    """Test 4: assembled tool_calls name match, args JSON object, terminal tool finish."""
+    """Assembled tool_calls name match, args JSON object, terminal tool finish."""
     if status != 200:
         return OracleResult.fail(f"expected 200, got {status}")
     if not is_event_stream_content_type(headers):
@@ -544,26 +631,18 @@ def oracle_stream_forced_tool(
         )
     events = parse_sse(body_raw)
     assembled = assemble_chat_stream(events)
-    if assembled.had_error_frame or "error" in assembled.finish_reasons:
-        return OracleResult.fail("stream contains error frame (not a clean forced-tool path)")
-    if not assembled.saw_done:
-        return OracleResult.fail("chat stream missing data: [DONE] terminal sentinel")
+    clean = _stream_clean_done(assembled)
+    if clean is not None:
+        return clean
     tcs = assembled.ordered_tool_calls()
     if not tcs:
         return OracleResult.fail("no tool_calls assembled from stream")
     primary = tcs[0]
     if primary.name != expected_name:
         return OracleResult.fail(f"tool name {primary.name!r} != {expected_name!r}")
-    if not primary.arguments:
-        return OracleResult.fail("empty tool arguments")
-    try:
-        args = json.loads(primary.arguments)
-    except json.JSONDecodeError as e:
-        return OracleResult.fail(f"tool arguments not valid JSON: {e}")
-    if not isinstance(args, dict):
-        return OracleResult.fail(
-            f"tool arguments JSON is not an object: {type(args).__name__}"
-        )
+    args_ok = _json_object_arguments(primary.arguments)
+    if not args_ok.ok:
+        return args_ok
     terminal = assembled.finish_reasons
     if not terminal:
         return OracleResult.fail("missing terminal finish_reason")
@@ -572,6 +651,258 @@ def oracle_stream_forced_tool(
             f"expected finish_reason tool_calls among {terminal}, got no tool finish"
         )
     return OracleResult.pass_("stream forced tool: name, args JSON, terminal tool finish")
+
+
+class _Turn2Pending:
+    """Turn 2 was not supplied yet. Distinct from an explicit skip (None)."""
+
+
+_TURN2_PENDING = _Turn2Pending()
+
+
+@dataclass(frozen=True)
+class ClaudeNamedToolResult:
+    """Result of the Claude named-tool pass rule.
+
+    `needs_turn2` is set only when turn 1 is a valid tool call and `turn2_body`
+    was left pending. `ok` is false in that case so a caller cannot pass without
+    judging turn 2. `ok` is true only for a finished pass.
+    """
+
+    ok: bool
+    reason: str
+    needs_turn2: bool = False
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    assistant_content: Any = None
+
+
+def _named_fail(reason: str) -> ClaudeNamedToolResult:
+    return ClaudeNamedToolResult(ok=False, reason=reason)
+
+
+def _judge_named_tool_turn2(
+    *,
+    nonce: str | None,
+    turn2_status: int | None,
+    turn2_body: Any,
+    tool_calls: tuple[dict[str, Any], ...],
+    assistant_content: Any,
+) -> ClaudeNamedToolResult:
+    if turn2_body is _TURN2_PENDING:
+        return ClaudeNamedToolResult(
+            ok=False,
+            needs_turn2=True,
+            reason="turn 2 required after tool call",
+            tool_calls=tool_calls,
+            assistant_content=assistant_content,
+        )
+    if turn2_body is None:
+        return _named_fail("skipped turn-2 when a tool call is present")
+    if turn2_status != 200:
+        return _named_fail(f"turn2 status {turn2_status}, expected 200")
+    if not isinstance(nonce, str) or not nonce:
+        return _named_fail("turn2 nonce missing")
+    echoed = oracle_final_text_contains_nonce(turn2_body, nonce)
+    if not echoed.ok:
+        return _named_fail(echoed.reason)
+    return ClaudeNamedToolResult(
+        ok=True,
+        reason="named tool call and turn-2 nonce echo",
+        tool_calls=tool_calls,
+        assistant_content=assistant_content,
+    )
+
+
+def _assembled_tool_call_payloads(
+    assembled: AssembledChatStream,
+) -> tuple[dict[str, Any], ...]:
+    payloads: list[dict[str, Any]] = []
+    for tc in assembled.ordered_tool_calls():
+        call: dict[str, Any] = {
+            "type": "function",
+            "function": {"name": tc.name, "arguments": tc.arguments},
+        }
+        if isinstance(tc.id, str) and tc.id:
+            call["id"] = tc.id
+        payloads.append(call)
+    return tuple(payloads)
+
+
+def _each_tool_call_matches(
+    raw_calls: Sequence[Any],
+    *,
+    expected_name: str,
+) -> tuple[dict[str, Any], ...] | ClaudeNamedToolResult:
+    """Every call must use the expected name and JSON object arguments."""
+    checked: list[dict[str, Any]] = []
+    for tc in raw_calls:
+        if not isinstance(tc, dict):
+            return _named_fail("tool call is not an object")
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            return _named_fail("tool call missing function")
+        name = fn.get("name")
+        if not isinstance(name, str) or name != expected_name:
+            return _named_fail(f"tool name {name!r} != {expected_name!r}")
+        args_ok = _json_object_arguments(fn.get("arguments"))
+        if not args_ok.ok:
+            return _named_fail(args_ok.reason)
+        checked.append(tc)
+    return tuple(checked)
+
+
+def _oracle_claude_named_tool_nonstream(
+    body: Any,
+    *,
+    expected_name: str,
+    nonce: str | None,
+    turn2_status: int | None,
+    turn2_body: Any,
+) -> ClaudeNamedToolResult:
+    if not isinstance(body, dict):
+        return _named_fail("response is not a JSON object")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return _named_fail("missing choices")
+    choice = choices[0]
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        return _named_fail("missing message")
+    raw_calls = msg.get("tool_calls")
+    # A non-list value is not a text reply. null means no tool call.
+    if raw_calls is not None and not isinstance(raw_calls, list):
+        return _named_fail("tool_calls is not a list")
+    if isinstance(raw_calls, list) and raw_calls:
+        checked = _each_tool_call_matches(raw_calls, expected_name=expected_name)
+        if isinstance(checked, ClaudeNamedToolResult):
+            return checked
+        if choice.get("finish_reason") != "tool_calls":
+            return _named_fail(
+                f"expected finish_reason tool_calls, got {choice.get('finish_reason')!r}"
+            )
+        return _judge_named_tool_turn2(
+            nonce=nonce,
+            turn2_status=turn2_status,
+            turn2_body=turn2_body,
+            tool_calls=checked,
+            assistant_content=msg.get("content"),
+        )
+    if _is_truthy_error_field(body.get("error")) or choice.get("finish_reason") == "error":
+        return _named_fail("error frame in named-tool reply")
+    content = msg.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return _named_fail("empty text reply with no tool call")
+    if choice.get("finish_reason") != "stop":
+        return _named_fail(
+            f"expected finish_reason stop, got {choice.get('finish_reason')!r}"
+        )
+    return ClaudeNamedToolResult(ok=True, reason="named-tool text reply")
+
+
+def _oracle_claude_named_tool_stream(
+    status: int,
+    headers: Mapping[str, str],
+    body: Any,
+    *,
+    expected_name: str,
+    nonce: str | None,
+    turn2_status: int | None,
+    turn2_body: Any,
+) -> ClaudeNamedToolResult:
+    if not isinstance(body, str):
+        return _named_fail("stream body is not text")
+    if not is_event_stream_content_type(headers):
+        return _named_fail(
+            f"expected text/event-stream, got {content_type_main(headers)!r}"
+        )
+    assembled = assemble_chat_stream(parse_sse(body))
+    if assembled.malformed_tool_delta:
+        return _named_fail("malformed tool call delta")
+    if assembled.ordered_tool_calls():
+        tool_result = oracle_stream_forced_tool(
+            status, headers, body, expected_name=expected_name
+        )
+        if not tool_result.ok:
+            return _named_fail(tool_result.reason)
+        # Terminal finish must be tool_calls, not an earlier tool_calls chunk
+        # followed by a different finish.
+        if not assembled.finish_reasons or assembled.finish_reasons[-1] != "tool_calls":
+            return _named_fail(
+                f"expected finish_reason tool_calls, got {assembled.finish_reasons!r}"
+            )
+        checked = _each_tool_call_matches(
+            _assembled_tool_call_payloads(assembled),
+            expected_name=expected_name,
+        )
+        if isinstance(checked, ClaudeNamedToolResult):
+            return checked
+        content = assembled.content if assembled.content else None
+        return _judge_named_tool_turn2(
+            nonce=nonce,
+            turn2_status=turn2_status,
+            turn2_body=turn2_body,
+            tool_calls=checked,
+            assistant_content=content,
+        )
+    clean = _stream_clean_done(assembled)
+    if clean is not None:
+        return _named_fail(clean.reason)
+    if not assembled.content.strip():
+        return _named_fail("empty text reply with no tool call")
+    if not assembled.finish_reasons or assembled.finish_reasons[-1] != "stop":
+        return _named_fail(
+            f"expected finish_reason stop, got {assembled.finish_reasons!r}"
+        )
+    return ClaudeNamedToolResult(ok=True, reason="named-tool text stream")
+
+
+def oracle_claude_named_tool(
+    status: int,
+    headers: Mapping[str, str],
+    body: Any,
+    *,
+    expected_name: str,
+    stream: bool = False,
+    nonce: str | None = None,
+    turn2_status: int | None = None,
+    turn2_body: Any = _TURN2_PENDING,
+) -> ClaudeNamedToolResult:
+    """Pass rule for both Claude named-tool live tests.
+
+    Requires HTTP 200 and `tool_choice` in `x-omni-dropped`. A tool call must
+    match `expected_name`, carry JSON object arguments, and end with
+    finish_reason `tool_calls` (`data: [DONE]` on a stream, and no error
+    frame). That branch requires turn 2 to echo `nonce`. No tool call requires
+    nonempty text, finish_reason `stop`, no error frame (`data: [DONE]` on a
+    stream), and turn 2 is skipped.
+
+    Leave `turn2_body` pending to learn whether turn 2 is required
+    (`needs_turn2`). Pass `turn2_body=None` when turn 2 was skipped.
+    `body` is parsed JSON when `stream` is false, and the raw SSE text when
+    `stream` is true.
+    """
+    if status != 200:
+        return _named_fail(f"expected 200, got {status}")
+    dropped = oracle_dropped_tool_choice(headers)
+    if not dropped.ok:
+        return _named_fail(dropped.reason)
+    if stream:
+        return _oracle_claude_named_tool_stream(
+            status,
+            headers,
+            body,
+            expected_name=expected_name,
+            nonce=nonce,
+            turn2_status=turn2_status,
+            turn2_body=turn2_body,
+        )
+    return _oracle_claude_named_tool_nonstream(
+        body,
+        expected_name=expected_name,
+        nonce=nonce,
+        turn2_status=turn2_status,
+        turn2_body=turn2_body,
+    )
 
 
 def oracle_responses_stream_happy(

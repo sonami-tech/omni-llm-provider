@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import sys
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from tools.live_http_suite.client import HttpResponse, LiveHttpClient, TransportError
 from tools.live_http_suite.config import UNKNOWN_MODEL, SuiteConfig
@@ -72,6 +73,121 @@ class LiveHttpSuite:
         except TransportError as e:
             raise SuiteFailure(f"transport error on POST {path}: {e}") from e
 
+    def _post_named_tool_turn2(
+        self,
+        *,
+        nonce: str,
+        tools: list,
+        user_content: str,
+        assistant_content: Any,
+        tool_calls: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+    ) -> HttpResponse:
+        """Turn 2 after a named tool call. One tool result per call, ids matched.
+
+        Arguments are sent as a JSON string. A missing id is filled so the
+        assistant call and the tool result use the same id.
+        """
+        calls: list[dict[str, Any]] = []
+        for raw in tool_calls:
+            call = dict(raw)
+            fn = call.get("function")
+            if isinstance(fn, dict):
+                fn = dict(fn)
+                args = fn.get("arguments")
+                if isinstance(args, dict):
+                    fn["arguments"] = json.dumps(args)
+                call["function"] = fn
+            calls.append(call)
+        used = {
+            call["id"]
+            for call in calls
+            if isinstance(call.get("id"), str) and call["id"].strip()
+        }
+        seq = 1
+        tool_messages: list[dict[str, Any]] = []
+        for call in calls:
+            tid = call.get("id")
+            if not isinstance(tid, str) or not tid.strip():
+                while f"call_nonce_{seq}" in used:
+                    seq += 1
+                tid = f"call_nonce_{seq}"
+                seq += 1
+                used.add(tid)
+                call["id"] = tid
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tid,
+                    "content": (
+                        f"nonce={nonce}. Reply with ONLY that digit nonce and nothing else."
+                    ),
+                }
+            )
+        body = {
+            "model": self.cfg.claude_model,
+            "messages": [
+                {"role": "user", "content": user_content},
+                {
+                    "role": "assistant",
+                    "content": assistant_content,
+                    "tool_calls": calls,
+                },
+                *tool_messages,
+            ],
+            "tools": tools,
+            "tool_choice": "none",
+            "max_tokens": 64,
+        }
+        return self._post("/v1/chat/completions", body, retry=False)
+
+    def _finish_claude_named_tool(
+        self,
+        *,
+        resp: HttpResponse,
+        expected_name: str,
+        stream: bool,
+        nonce: str,
+        tools: list,
+        turn2_user_content: str,
+    ) -> None:
+        """Judge turn 1 with the shipped pass rule, then turn 2 only if required."""
+        body: Any = resp.body if stream else O.parse_json_body(resp.body)
+        judged = O.oracle_claude_named_tool(
+            resp.status,
+            resp.headers,
+            body,
+            expected_name=expected_name,
+            stream=stream,
+        )
+        if judged.needs_turn2:
+            resp2 = self._post_named_tool_turn2(
+                nonce=nonce,
+                tools=tools,
+                user_content=turn2_user_content,
+                assistant_content=judged.assistant_content,
+                tool_calls=judged.tool_calls,
+            )
+            parsed2 = O.parse_json_body(resp2.body)
+            if parsed2 is None:
+                raise SuiteFailure(f"turn2 body is not JSON: {resp2.body[:400]}")
+            final = O.oracle_claude_named_tool(
+                resp.status,
+                resp.headers,
+                body,
+                expected_name=expected_name,
+                stream=stream,
+                nonce=nonce,
+                turn2_status=resp2.status,
+                turn2_body=parsed2,
+            )
+            if not final.ok:
+                raise SuiteFailure(
+                    f"{final.reason}; turn2={resp2.status}:{resp2.body[:500]}"
+                )
+            return
+        if not judged.ok:
+            raise SuiteFailure(f"{judged.reason}; body={resp.body[:500]}")
+
     # -- tests ---------------------------------------------------------------
 
     def test_unknown_model_nonstream(self) -> None:
@@ -104,10 +220,12 @@ class LiveHttpSuite:
             raise SuiteFailure(result.reason)
 
     def test_claude_tool_loop_nonstream(self) -> None:
-        """3. Claude tool loop non-stream with digit nonce.
+        """3. Claude named tool, non-stream.
 
-        Claude receives the named choice as `auto` (issue #63), so the tool call
-        relies on the prompt wording and the reply must report `tool_choice`.
+        HTTP 200 and x-omni-dropped tool_choice are required. A tool call is
+        checked for name, JSON object arguments, and finish_reason tool_calls,
+        then turn 2 must echo the digit nonce. With no tool call, nonempty
+        text and finish_reason stop pass and turn 2 is skipped.
         """
         self.require_pin(self.cfg.claude_model)
         nonce = _nonce_digits(8)
@@ -127,17 +245,14 @@ class LiveHttpSuite:
                 },
             }
         ]
-        # Turn 1: name the tool; Omni sends it to Claude as `auto`.
+        # Turn 1 names the tool. Omni sends that choice to Claude as auto.
+        # Turn 2, when a tool call is present, must not add a user message
+        # after role:tool. Claude translate maps tool to user and rejects
+        # adjacent user turns that are not coalesced.
+        turn1_user = "Call the report_nonce tool now. Do not answer in plain text first."
         body1 = {
             "model": self.cfg.claude_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "Call the report_nonce tool now. Do not answer in plain text first."
-                    ),
-                }
-            ],
+            "messages": [{"role": "user", "content": turn1_user}],
             "tools": tools,
             "tool_choice": {
                 "type": "function",
@@ -146,93 +261,49 @@ class LiveHttpSuite:
             "max_tokens": 256,
         }
         resp1 = self._post("/v1/chat/completions", body1, retry=False)
-        if resp1.status != 200:
-            raise SuiteFailure(f"turn1 status {resp1.status}: {resp1.body[:400]}")
-        dropped1 = O.oracle_dropped_tool_choice(resp1.headers)
-        if not dropped1.ok:
-            raise SuiteFailure(f"turn1: {dropped1.reason}")
-        parsed1 = O.parse_json_body(resp1.body)
-        r1 = O.oracle_chat_tool_calls_nonstream(parsed1, expected_name=tool_name)
-        if not r1.ok:
-            raise SuiteFailure(f"turn1: {r1.reason}; body={resp1.body[:500]}")
-
-        assert isinstance(parsed1, dict)
-        choice0 = parsed1["choices"][0]
-        assistant_msg = choice0["message"]
-        tool_calls = assistant_msg["tool_calls"]
-        tool_call_id = tool_calls[0].get("id") or "call_nonce_1"
-
-        # Turn 2: tool result carries the digit nonce AND the instruction to
-        # echo it. Do NOT append a trailing user message after role:tool —
-        # Claude translate maps tool → user and rejects adjacent user turns
-        # that are not coalesced (would be a live 400).
-        body2 = {
-            "model": self.cfg.claude_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (
-                        "Call the report_nonce tool now. Do not answer in plain text first. "
-                        "After the tool returns, reply with ONLY the digit nonce and nothing else."
-                    ),
-                },
-                {
-                    "role": "assistant",
-                    "content": assistant_msg.get("content"),
-                    "tool_calls": tool_calls,
-                },
-                {
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": (
-                        f"nonce={nonce}. Reply with ONLY that digit nonce and nothing else."
-                    ),
-                },
-            ],
-            "tools": tools,
-            "tool_choice": "none",
-            "max_tokens": 64,
-        }
-        resp2 = self._post("/v1/chat/completions", body2, retry=False)
-        if resp2.status != 200:
-            raise SuiteFailure(f"turn2 status {resp2.status}: {resp2.body[:400]}")
-        parsed2 = O.parse_json_body(resp2.body)
-        r2 = O.oracle_final_text_contains_nonce(parsed2, nonce)
-        if not r2.ok:
-            raise SuiteFailure(f"turn2: {r2.reason}; body={resp2.body[:500]}")
+        self._finish_claude_named_tool(
+            resp=resp1,
+            expected_name=tool_name,
+            stream=False,
+            nonce=nonce,
+            tools=tools,
+            turn2_user_content=(
+                turn1_user
+                + " After the tool returns, reply with ONLY the digit nonce and nothing else."
+            ),
+        )
 
     def test_stream_forced_tool(self) -> None:
-        """4. Stream + named tool on haiku.
+        """4. Claude named tool, stream.
 
-        Claude receives the named choice as `auto` (issue #63), so the tool call
-        relies on the prompt wording and the reply must report `tool_choice`.
+        Same pass rule as the non-stream named-tool test. A stream also
+        requires data: [DONE]. No tool call additionally requires no error
+        frame. Turn 2 runs only when a tool call is present.
         """
         self.require_pin(self.cfg.claude_model)
+        nonce = _nonce_digits(8)
         tool_name = "get_weather"
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "description": "Get weather for a city",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                        },
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        turn1_user = "What is the weather in Paris? Use the get_weather tool."
         body = {
             "model": self.cfg.claude_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "What is the weather in Paris? Use the get_weather tool.",
-                }
-            ],
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool_name,
-                        "description": "Get weather for a city",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "city": {"type": "string"},
-                            },
-                            "required": ["city"],
-                        },
-                    },
-                }
-            ],
+            "messages": [{"role": "user", "content": turn1_user}],
+            "tools": tools,
             "tool_choice": {
                 "type": "function",
                 "function": {"name": tool_name},
@@ -241,14 +312,17 @@ class LiveHttpSuite:
             "max_tokens": 256,
         }
         resp = self._post("/v1/chat/completions", body, retry=False)
-        dropped = O.oracle_dropped_tool_choice(resp.headers)
-        if resp.status == 200 and not dropped.ok:
-            raise SuiteFailure(dropped.reason)
-        result = O.oracle_stream_forced_tool(
-            resp.status, resp.headers, resp.body, expected_name=tool_name
+        self._finish_claude_named_tool(
+            resp=resp,
+            expected_name=tool_name,
+            stream=True,
+            nonce=nonce,
+            tools=tools,
+            turn2_user_content=(
+                turn1_user
+                + " After the tool returns, reply with ONLY the digit nonce and nothing else."
+            ),
         )
-        if not result.ok:
-            raise SuiteFailure(f"{result.reason}; body[:500]={resp.body[:500]!r}")
 
     def test_responses_stream_happy(self) -> None:
         """5. Responses stream happy path."""
