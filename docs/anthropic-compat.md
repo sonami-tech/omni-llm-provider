@@ -83,6 +83,15 @@ thinking is never emitted on Grok/Codex Anthropic SSE/JSON.
 | Unknown top-level keys | Ignored |
 | Adjacent same-role after thinking drop | 400 (fail loud) |
 
+## Request body size
+
+`/v1/messages` and `/v1/messages/count_tokens` use the same
+`MAX_REQUEST_BODY_BYTES` limit as Chat and Responses. Only a length-limit
+failure on those two routes is HTTP 413 `request_too_large`. Any other
+body-read failure stays HTTP 400 `invalid_request_error`. This happens before
+the native or translated split. Chat and Responses keep the body-size status
+their extractors already return.
+
 ## Errors (translated path)
 
 | Failure | HTTP | Anthropic error type |

@@ -31,7 +31,11 @@ adds one user message with the labeled images after the run of tool messages.
 That path has offline tests only.
 
 Chat, Responses, and Anthropic routes share one request body limit,
-`MAX_REQUEST_BODY_BYTES` in `crates/bin/omni/src/main.rs`.
+`MAX_REQUEST_BODY_BYTES` in `crates/bin/omni/src/main.rs`. On
+`/v1/messages` and `/v1/messages/count_tokens`, only a failure of that length
+limit is HTTP 413 with Anthropic error type `request_too_large`. Any other
+failure while reading those bodies stays HTTP 400 `invalid_request_error`.
+Chat and Responses keep the body-size status their extractors already return.
 
 Codex caller output caps (`max_tokens` / `max_completion_tokens` on Chat,
 `max_output_tokens` on Responses, `max_tokens` on `/v1/messages`): the REST

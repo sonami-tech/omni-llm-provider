@@ -609,6 +609,7 @@ fn build_router(state: Arc<AppState>, auth_keys: Arc<HashSet<String>>) -> Router
         .with_state(state)
         // Raises the `Json` extractor limit (Chat and Responses). The
         // Anthropic routes read the raw body with the same constant.
+        // Only a length-limit failure on those routes is HTTP 413.
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         // Always layer; empty keys still run dual-credential / strict checks on
         // Anthropic paths, then allow-all when no membership set is configured.
@@ -2566,8 +2567,23 @@ async fn anthropic_count_tokens_inner(
 async fn read_anthropic_body_bytes(request: Request<Body>) -> Result<Vec<u8>, AppError> {
     let body = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BODY_BYTES)
         .await
-        .map_err(|error| AppError::BadRequest(format!("failed to read body: {error}")))?;
+        .map_err(anthropic_body_read_error)?;
     Ok(body.to_vec())
+}
+
+/// Map a `to_bytes` failure on `/v1/messages` and `/v1/messages/count_tokens`.
+/// A length-limit error is 413 `request_too_large`. Every other read failure
+/// stays 400. Chat and Responses do not use this mapping.
+fn anthropic_body_read_error(error: axum::Error) -> AppError {
+    use std::error::Error as StdError;
+    let length_limit = StdError::source(&error)
+        .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
+    let message = format!("failed to read body: {error}");
+    if length_limit {
+        AppError::Http(StatusCode::PAYLOAD_TOO_LARGE, message)
+    } else {
+        AppError::BadRequest(message)
+    }
 }
 
 /// Status mapping for translated Anthropic path only (plan §4.3).
@@ -2922,10 +2938,11 @@ fn request_id_header(request_id: &str) -> header::HeaderValue {
 /// Anthropic-native (`/v1/messages`) error envelope. `classify_upstream` routes
 /// 400 and 404 through the dedicated `AppError::BadRequest`/`NotFound` variants,
 /// so the statuses that actually reach here via `AppError::Http` are
-/// 409/422/429/502/503/504 (plus 408->504); the 409/422/other arms below cover
-/// them, with everything else falling through to `api_error`.
+/// 409/422/413/429/502/503/504 (plus 408->504). 413 is the body-length limit.
+/// Everything else falls through to `api_error`.
 fn anthropic_error_type_for_status(status: StatusCode) -> &'static str {
     match status.as_u16() {
+        413 => "request_too_large",
         429 => "rate_limit_error",
         400 | 409 | 422 => "invalid_request_error",
         404 => "not_found_error",
@@ -6962,6 +6979,92 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             post("/v1/chat/completions", too_big.to_string()).await,
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_body_length_limit_is_413_request_too_large() {
+        // WHY (issue #61): Anthropic clients expect 413 request_too_large when
+        // the body exceeds the limit. Any other read failure stays 400.
+        // Expected status and type are the contract, not a second mapper.
+        use tower::ServiceExt;
+
+        async fn error_fields(resp: axum::response::Response) -> (StatusCode, String, String) {
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&bytes).expect("anthropic error json");
+            assert_eq!(value["type"], "error", "{value}");
+            let kind = value["error"]["type"].as_str().unwrap_or("").to_string();
+            let message = value["error"]["message"].as_str().unwrap_or("").to_string();
+            (status, kind, message)
+        }
+
+        fn failing_body() -> Body {
+            Body::from_stream(futures_util::stream::once(async {
+                Err::<axum::body::Bytes, std::io::Error>(std::io::Error::other("read failed"))
+            }))
+        }
+
+        async fn post_route(path: &'static str, body: Body) -> axum::response::Response {
+            let app = mk_app_with(HashMap::new(), Arc::new(HashSet::new()));
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .expect("router responds")
+        }
+
+        let limited = axum::body::to_bytes(Body::from("too-big"), 1)
+            .await
+            .expect_err("body over the to_bytes limit");
+        let (status, kind, message) =
+            error_fields(anthropic_error_response(anthropic_body_read_error(limited))).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(kind, "request_too_large");
+        assert!(
+            message.contains("failed to read body"),
+            "length-limit message: {message}"
+        );
+
+        let broken = axum::body::to_bytes(failing_body(), usize::MAX)
+            .await
+            .expect_err("non-limit body read failure");
+        let (status, kind, message) =
+            error_fields(anthropic_error_response(anthropic_body_read_error(broken))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+        assert!(
+            message.contains("failed to read body") && message.contains("read failed"),
+            "other read failure: {message}"
+        );
+
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let (status, kind, message) = error_fields(
+                post_route(path, Body::from(vec![b'x'; MAX_REQUEST_BODY_BYTES + 1])).await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            assert_eq!(kind, "request_too_large", "{path}");
+            assert!(
+                message.contains("failed to read body"),
+                "{path} length-limit message: {message}"
+            );
+
+            let (status, kind, message) =
+                error_fields(post_route(path, failing_body()).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(kind, "invalid_request_error", "{path}");
+            assert!(
+                message.contains("failed to read body") && message.contains("read failed"),
+                "{path} other read failure: {message}"
+            );
+        }
     }
 
     #[tokio::test]

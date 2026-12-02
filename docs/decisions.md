@@ -350,3 +350,14 @@ pseudo-streaming.
 - Source of truth: `claude_output_effort_value` /
   `apply_client_effort_to_output_config` in `crates/provider-claude/src/translate.rs`.
   User summary: `docs/README.md`. Design: `docs/DESIGN.md`.
+
+## Anthropic oversized body status (issue #61)
+
+- Decision: when `/v1/messages` or `/v1/messages/count_tokens` fails to read
+  the body because it exceeds `MAX_REQUEST_BODY_BYTES`, return HTTP 413 and
+  Anthropic error type `request_too_large`.
+- Decision: any other body-read failure on those routes stays HTTP 400
+  `invalid_request_error`.
+- Decision: Chat and Responses body-size status codes stay as they are.
+- Source of truth: `anthropic_body_read_error` in `crates/bin/omni/src/main.rs`.
+  User summary: `docs/anthropic-compat.md` and `docs/compatibility-matrix.md`.

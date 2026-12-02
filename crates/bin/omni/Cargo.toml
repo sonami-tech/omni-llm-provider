@@ -16,6 +16,9 @@ provider-codex = { path = "../../provider-codex" }
 provider-grok = { path = "../../provider-grok" }
 
 axum.workspace = true
+# `to_bytes` reports an over-limit body as `LengthLimitError`. axum does not
+# re-export that type, so the Anthropic 413 mapping names it from here.
+http-body-util = "0.1.3"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
