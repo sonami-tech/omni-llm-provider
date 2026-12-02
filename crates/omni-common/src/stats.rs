@@ -931,6 +931,67 @@ mod tests {
         KeyAttribution { id, display: id }
     }
 
+    /// Request count and four token totals on the human row that names `id`.
+    /// Counts may use thousands separators. The checked lines are only that row.
+    fn assert_human_key_row(
+        human: &str,
+        display: &str,
+        id: &str,
+        requests: u64,
+        usage: (u64, u64, u64, u64),
+    ) {
+        let lines: Vec<&str> = human.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.split_whitespace().any(|word| word == id))
+            .unwrap_or_else(|| panic!("human report has no row for {id}\n{human}"));
+        let header = lines[at];
+        assert!(
+            header.split_whitespace().any(|word| word == display),
+            "display {display} is not on the row for {id}: {header}\n{human}"
+        );
+        let count = header
+            .split(" - ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("")
+            .replace(',', "");
+        assert_eq!(
+            count,
+            requests.to_string(),
+            "request count for {id} is not on its row: {header}\n{human}"
+        );
+        let tokens = lines.get(at + 1).copied().unwrap_or("");
+        let cache = lines.get(at + 2).copied().unwrap_or("");
+        assert_eq!(
+            report_number(tokens, "in="),
+            usage.0.to_string(),
+            "input tokens for {id} are not on its row: {tokens}\n{human}"
+        );
+        assert_eq!(
+            report_number(tokens, "out="),
+            usage.1.to_string(),
+            "output tokens for {id} are not on its row: {tokens}\n{human}"
+        );
+        assert_eq!(
+            report_number(cache, "read="),
+            usage.2.to_string(),
+            "cache read for {id} is not on its row: {cache}\n{human}"
+        );
+        assert_eq!(
+            report_number(cache, "create="),
+            usage.3.to_string(),
+            "cache create for {id} is not on its row: {cache}\n{human}"
+        );
+    }
+
+    fn report_number(line: &str, label: &str) -> String {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(label))
+            .unwrap_or("")
+            .replace(',', "")
+    }
+
     #[test]
     fn token_usage_defaults_and_fields() {
         let u = TokenUsage::default();
@@ -1261,5 +1322,203 @@ mod tests {
             assert_eq!(stats.snapshot().active_requests, 1);
         }
         assert_eq!(stats.snapshot().active_requests, 0);
+    }
+
+    // Each stats file has its own HMAC secret, so one raw key must not share an
+    // attribution id across two databases. Reopening one file keeps that file's id.
+    #[test]
+    fn same_raw_key_gets_different_attribution_ids_per_database() {
+        let raw = "abcdAAAAzzzzwxyz";
+        let display = "abcd...wxyz";
+        let path_a = temp_db_path();
+        let path_b = temp_db_path();
+        let _keep_a = TempDb(path_a.clone());
+        let _keep_b = TempDb(path_b.clone());
+
+        let stats_a = Stats::open(&path_a).expect("open first stats db");
+        let stats_b = Stats::open(&path_b).expect("open second stats db");
+        let id_a = stats_a.gateway_key_id(raw);
+        let id_b = stats_b.gateway_key_id(raw);
+        assert_ne!(
+            id_a, id_b,
+            "the same raw key must get a different id in each stats database"
+        );
+        assert_eq!(stats_a.gateway_key_id(raw), id_a);
+        assert_ne!(id_a, raw);
+        assert_ne!(id_b, raw);
+
+        stats_a.record_request("m", Some(KeyAttribution { id: &id_a, display }));
+        stats_b.record_request("m", Some(KeyAttribution { id: &id_b, display }));
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert_eq!(snap_a.api_keys.get(&id_a).copied(), Some(1));
+        assert_eq!(snap_b.api_keys.get(&id_b).copied(), Some(1));
+        assert!(!snap_a.api_keys.contains_key(&id_b));
+        assert!(!snap_b.api_keys.contains_key(&id_a));
+        assert!(!snap_a.api_keys.contains_key(raw));
+        assert!(!snap_b.api_keys.contains_key(raw));
+
+        let human_a = stats_a.format_human(None);
+        let human_b = stats_b.format_human(None);
+        assert_human_key_row(&human_a, display, &id_a, 1, (0, 0, 0, 0));
+        assert_human_key_row(&human_b, display, &id_b, 1, (0, 0, 0, 0));
+        assert!(!human_a.contains(&id_b), "{human_a}");
+        assert!(!human_b.contains(&id_a), "{human_b}");
+        assert!(!human_a.contains(raw) && !human_b.contains(raw));
+
+        drop(stats_a);
+        let reopened = Stats::open(&path_a).expect("reopen first stats db");
+        assert_eq!(reopened.gateway_key_id(raw), id_a);
+        assert_eq!(reopened.snapshot().api_keys.get(&id_a).copied(), Some(1));
+        assert_human_key_row(
+            &reopened.format_human(None),
+            display,
+            &id_a,
+            1,
+            (0, 0, 0, 0),
+        );
+    }
+
+    // A file written with the pre-change per-key table: request counts on
+    // `requests_by_key`, token totals only on the model. No tokens_by_key,
+    // key_display, or key_mac_secret. Not created through Stats::open.
+    fn write_legacy_per_key_db(path: &std::path::Path) {
+        use redb::{Database, TableHandle};
+
+        let db = Database::create(path).expect("create legacy stats file");
+        let write = db.begin_write().expect("legacy write");
+        {
+            let mut total = write
+                .open_table(super::TOTAL_REQUESTS)
+                .expect("total_requests");
+            total.insert(super::TOTAL_KEY, 6u64).expect("total");
+            let mut errors = write.open_table(super::TOTAL_ERRORS).expect("total_errors");
+            errors.insert(super::TOTAL_KEY, 0u64).expect("errors");
+            let mut last = write
+                .open_table(super::LAST_REQUEST_AT)
+                .expect("last_request_at");
+            last.insert(super::TOTAL_KEY, "2020-01-01T00:00:00+00:00")
+                .expect("last");
+            let mut models = write
+                .open_table(super::REQUESTS_BY_MODEL)
+                .expect("requests_by_model");
+            models.insert("legacy-model", 6u64).expect("model requests");
+            let mut keys = write
+                .open_table(super::REQUESTS_BY_KEY)
+                .expect("requests_by_key");
+            keys.insert("legacy-key-a", 4u64).expect("key a");
+            keys.insert("legacy-key-b", 2u64).expect("key b");
+            let mut tokens = write
+                .open_table(super::TOKENS_BY_MODEL)
+                .expect("tokens_by_model");
+            let payload = br#"{"input_tokens":111,"output_tokens":222,"cache_read_input_tokens":333,"cache_creation_input_tokens":444}"#;
+            tokens
+                .insert("legacy-model", payload.as_slice())
+                .expect("model tokens");
+        }
+        write.commit().expect("commit legacy stats file");
+        drop(db);
+
+        let db = Database::open(path).expect("read legacy stats file");
+        let read = db.begin_read().expect("legacy read");
+        let mut names: Vec<String> = read
+            .list_tables()
+            .expect("list legacy tables")
+            .map(|table| table.name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "last_request_at".to_string(),
+                "requests_by_key".to_string(),
+                "requests_by_model".to_string(),
+                "tokens_by_model".to_string(),
+                "total_errors".to_string(),
+                "total_requests".to_string(),
+            ],
+            "legacy file must not contain this change's per-key token tables"
+        );
+    }
+
+    #[test]
+    fn legacy_per_key_rows_do_not_receive_token_totals() {
+        let path = temp_db_path();
+        let _cleanup = TempDb(path.clone());
+        write_legacy_per_key_db(&path);
+
+        let stats = Stats::open(&path).expect("open legacy stats file");
+        let snap = stats.snapshot();
+        let model_tokens = (111u64, 222u64, 333u64, 444u64);
+
+        assert_eq!(snap.total_requests, 6);
+        assert_eq!(
+            snap.last_request_at.as_deref(),
+            Some("2020-01-01T00:00:00+00:00")
+        );
+        assert_eq!(snap.api_keys.len(), 2);
+        assert_eq!(snap.api_keys.get("legacy-key-a").copied(), Some(4));
+        assert_eq!(snap.api_keys.get("legacy-key-b").copied(), Some(2));
+        assert!(!snap.api_keys.contains_key("legacy-model"));
+        let model = snap
+            .models
+            .get("legacy-model")
+            .expect("legacy model row survived open");
+        assert_eq!(model.requests, 6);
+        assert_eq!(
+            (
+                model.input_tokens,
+                model.output_tokens,
+                model.cache_read_input_tokens,
+                model.cache_creation_input_tokens,
+            ),
+            model_tokens,
+            "historical model totals stay on the model"
+        );
+        assert_eq!(snap.total_input_tokens, model_tokens.0);
+        assert_eq!(snap.total_output_tokens, model_tokens.1);
+        assert_eq!(snap.total_cache_read_input_tokens, model_tokens.2);
+        assert_eq!(snap.total_cache_creation_input_tokens, model_tokens.3);
+
+        for id in ["legacy-key-a", "legacy-key-b"] {
+            let row = snap
+                .api_key_usage
+                .get(id)
+                .unwrap_or_else(|| panic!("missing usage row for {id}"));
+            assert_eq!(
+                (
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cache_read_input_tokens,
+                    row.cache_creation_input_tokens,
+                ),
+                (0, 0, 0, 0),
+                "{id} received this change's token totals"
+            );
+        }
+
+        let human = stats.format_human(None);
+        assert_human_key_row(&human, "legacy-key-a", "legacy-key-a", 4, (0, 0, 0, 0));
+        assert_human_key_row(&human, "legacy-key-b", "legacy-key-b", 2, (0, 0, 0, 0));
+        let lines: Vec<&str> = human.lines().collect();
+        let model_at = lines
+            .iter()
+            .position(|line| *line == "  legacy-model")
+            .expect("human model row");
+        let block_end = lines[model_at + 1..]
+            .iter()
+            .position(|line| line.is_empty())
+            .map(|offset| model_at + 1 + offset)
+            .unwrap_or(lines.len());
+        let model_block = &lines[model_at..block_end];
+        assert!(
+            model_block.contains(&"    Tokens:       in=111  out=222"),
+            "model token totals missing from its own block: {model_block:?}\n{human}"
+        );
+        assert!(
+            model_block.contains(&"    Cache:        read=333  create=444"),
+            "model cache totals missing from its own block: {model_block:?}\n{human}"
+        );
     }
 }

@@ -12543,6 +12543,67 @@ rule = [
         );
     }
 
+    /// Request count and four token totals on the human `/stats` row for `id`.
+    /// A search of the whole report would still pass if two key rows were swapped.
+    fn assert_human_key_row(
+        human: &str,
+        display: &str,
+        id: &str,
+        requests: u64,
+        usage: (u64, u64, u64, u64),
+    ) {
+        let lines: Vec<&str> = human.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.split_whitespace().any(|word| word == id))
+            .unwrap_or_else(|| panic!("human report has no row for {id}\n{human}"));
+        let header = lines[at];
+        assert!(
+            header.split_whitespace().any(|word| word == display),
+            "display {display} is not on the row for {id}: {header}\n{human}"
+        );
+        let count = header
+            .split(" - ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("")
+            .replace(',', "");
+        assert_eq!(
+            count,
+            requests.to_string(),
+            "request count for {id} is not on its row: {header}\n{human}"
+        );
+        let tokens = lines.get(at + 1).copied().unwrap_or("");
+        let cache = lines.get(at + 2).copied().unwrap_or("");
+        assert_eq!(
+            human_report_number(tokens, "in="),
+            usage.0.to_string(),
+            "input tokens for {id} are not on its row: {tokens}\n{human}"
+        );
+        assert_eq!(
+            human_report_number(tokens, "out="),
+            usage.1.to_string(),
+            "output tokens for {id} are not on its row: {tokens}\n{human}"
+        );
+        assert_eq!(
+            human_report_number(cache, "read="),
+            usage.2.to_string(),
+            "cache read for {id} is not on its row: {cache}\n{human}"
+        );
+        assert_eq!(
+            human_report_number(cache, "create="),
+            usage.3.to_string(),
+            "cache create for {id} is not on its row: {cache}\n{human}"
+        );
+    }
+
+    fn human_report_number(line: &str, label: &str) -> String {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(label))
+            .unwrap_or("")
+            .replace(',', "")
+    }
+
     fn assert_model(view: &DurableView, name: &str, requests: u64, usage: (u64, u64, u64, u64)) {
         let row = view
             .models
@@ -12766,8 +12827,12 @@ rule = [
         assert!(counted.contains("999"), "{counted}");
 
         let before_reads = durable_view(&stats);
-        let id_a = id_for_tokens(&before_reads, key_a_usage);
-        let id_b = id_for_tokens(&before_reads, key_b_usage);
+        // Ids come from the raw keys, not from whichever row holds the totals.
+        // A swapped attribution must fail these checks.
+        let id_a = stats.gateway_key_id(KEY_A);
+        let id_b = stats.gateway_key_id(KEY_B);
+        assert_eq!(id_for_tokens(&before_reads, key_a_usage), id_a);
+        assert_eq!(id_for_tokens(&before_reads, key_b_usage), id_b);
         assert_ne!(id_a, id_b, "shared mask must stay two keys");
         assert_ne!(id_a, sha_a, "attribution must not be the unkeyed digest");
         assert_ne!(id_b, sha_b, "attribution must not be the unkeyed digest");
@@ -12793,6 +12858,20 @@ rule = [
                 .keys
                 .iter()
                 .any(|row| row.0.contains(KEY_A) || row.0.contains(KEY_B))
+        );
+
+        // Request counts still differ here (4 and 5). The later report has 5 and 5.
+        let early_human = expect_ok(
+            &auth_app,
+            json_request("GET", "/stats", Some(KEY_A), None, None),
+            "human stats while request counts differ",
+        )
+        .await;
+        assert_human_key_row(&early_human, MASK, &id_a, 4, key_a_usage);
+        assert_human_key_row(&early_human, MASK, &id_b, 5, key_b_usage);
+        assert!(
+            !early_human.contains(KEY_A) && !early_human.contains(KEY_B),
+            "{early_human}"
         );
 
         for path in [
@@ -12848,6 +12927,8 @@ rule = [
         drop(stats);
 
         let stats = Arc::new(Stats::open(&path).expect("reopen stats"));
+        assert_eq!(stats.gateway_key_id(KEY_A), id_a);
+        assert_eq!(stats.gateway_key_id(KEY_B), id_b);
         let reopened = durable_view(&stats);
         assert_eq!(reopened, persisted, "per-key split survives reopen");
         assert_model(&reopened, LEGACY, 1, legacy);
@@ -12906,29 +12987,8 @@ rule = [
         eprintln!("STATS_HUMAN_BEGIN\n{human}\nSTATS_HUMAN_END");
         eprintln!("STATS_JSON_BEGIN\n{json_body}\nSTATS_JSON_END");
 
-        assert!(human.contains(MASK), "{human}");
-        assert!(human.matches(MASK).count() >= 2, "{human}");
-        assert!(human.contains(&id_a) && human.contains(&id_b), "{human}");
-        assert!(human.contains(&format!("in={}", key_a_final.0)), "{human}");
-        assert!(human.contains(&format!("out={}", key_a_final.1)), "{human}");
-        assert!(
-            human.contains(&format!("read={}", key_a_final.2)),
-            "{human}"
-        );
-        assert!(
-            human.contains(&format!("create={}", key_a_final.3)),
-            "{human}"
-        );
-        assert!(human.contains(&format!("in={}", key_b_usage.0)), "{human}");
-        assert!(human.contains(&format!("out={}", key_b_usage.1)), "{human}");
-        assert!(
-            human.contains(&format!("read={}", key_b_usage.2)),
-            "{human}"
-        );
-        assert!(
-            human.contains(&format!("create={}", key_b_usage.3)),
-            "{human}"
-        );
+        assert_human_key_row(&human, MASK, &id_a, 5, key_a_final);
+        assert_human_key_row(&human, MASK, &id_b, 5, key_b_usage);
         assert!(!human.contains(KEY_A) && !human.contains(KEY_B), "{human}");
         assert!(
             !human.contains(&sha_a) && !human.contains(&sha_b),
