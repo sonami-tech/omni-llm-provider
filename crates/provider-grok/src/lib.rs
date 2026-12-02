@@ -1737,6 +1737,11 @@ struct XaiUsage {
 
 #[derive(Debug, Deserialize, Default)]
 struct XaiPromptDetails {
+    // Documented text counter. Canonical usage has no separate text total
+    // (`prompt_tokens` is the input total), so the mapper does not read this.
+    // The field stays so a parsed details object can hold it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    text_tokens: Option<u64>,
     cached_tokens: Option<u64>,
     audio_tokens: Option<u64>,
     image_tokens: Option<u64>,
@@ -3094,20 +3099,17 @@ mod tests {
                 // "ok" token, not an arithmetic error. Do not "repair" it by
                 // summing the two.
                 completion_tokens: Some(1),
-                // WHY (issue #40): this fixture models a prompt-cache MISS.
-                // It previously set the never-read `text_tokens: 2`; when
-                // 243b7ce trimmed that field off XaiPromptDetails the literal
-                // was rewritten to `cached_tokens: Some(2)`, which invented a
-                // fully cached 2-token prompt the modeled response never had.
-                // A miss reports `cached_tokens` as absent or zero (see
-                // grok_prompt_cache_key_reads_across_turns_live, which needs a
-                // hit to raise cache_read above zero), so the details object
-                // stays present with no cache read instead of carrying a
-                // fabricated value. Canonical usage cannot tell that present
-                // empty object from an absent one, so the wire half of the
-                // shape is pinned by xai_usage_keeps_present_empty_prompt_details
-                // rather than by the cache_read assertion below.
-                prompt_tokens_details: Some(XaiPromptDetails::default()),
+                // WHY (issue #44): this fixture models a prompt-cache miss in
+                // the Chat Completions shape xAI documents. prompt_tokens_details
+                // carries text_tokens, audio_tokens, image_tokens, and
+                // cached_tokens, and a miss is cached_tokens: 0. The wire half
+                // is pinned by xai_usage_parses_documented_cache_miss.
+                prompt_tokens_details: Some(XaiPromptDetails {
+                    text_tokens: Some(2),
+                    audio_tokens: Some(0),
+                    image_tokens: Some(0),
+                    cached_tokens: Some(0),
+                }),
                 completion_tokens_details: Some(XaiCompletionDetails {
                     reasoning_tokens: Some(10),
                     ..Default::default()
@@ -3128,56 +3130,79 @@ mod tests {
         );
         assert_eq!(
             canon.usage.cache_read, 0,
-            "fixture models a cache miss: details carry no cache read"
+            "fixture models a cache miss: cached_tokens is 0"
         );
         assert_eq!(canon.usage.reasoning_tokens, 10);
     }
 
     #[test]
-    fn xai_usage_keeps_present_empty_prompt_details() {
-        // WHY (issue #40): the cache-miss fixture above claims xAI's real miss
-        // shape, a `prompt_tokens_details` OBJECT that carries no
-        // `cached_tokens`. A canonical cache_read assertion cannot prove that
-        // shape: xai_usage_to_canonical uses `unwrap_or(0)`, which yields 0 for
-        // a present empty object and for an absent one alike. Pin the
-        // distinction where it is observable, at the parse step, and pin the
-        // positive control so a zero cache_read means "read and empty" rather
-        // than "never read".
-        let miss: XaiUsage = serde_json::from_value(json!({
-            "prompt_tokens": 2,
-            "completion_tokens": 1,
-            "prompt_tokens_details": {},
-            "completion_tokens_details": {"reasoning_tokens": 10}
+    fn xai_usage_parses_documented_cache_miss() {
+        // WHY (issue #44): xAI documents a Chat Completions cache miss as
+        // prompt_tokens_details with text_tokens, audio_tokens, image_tokens,
+        // and cached_tokens set to 0. Parse that object with the shipped
+        // completion type and map it with from_xai_chat_response. A hit with
+        // the same counters and a non-zero cached_tokens must still raise
+        // cache_read, so a zero result means the parsed zero was mapped.
+        let raw: XaiChatCompletion = serde_json::from_value(json!({
+            "id": "chatcmpl_miss",
+            "model": "grok-4.3",
+            "choices": [{
+                "message": {"content": "ok", "refusal": "policy"},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 1,
+                "prompt_tokens_details": {
+                    "text_tokens": 2,
+                    "audio_tokens": 0,
+                    "image_tokens": 0,
+                    "cached_tokens": 0
+                },
+                "completion_tokens_details": {"reasoning_tokens": 10}
+            }
         }))
         .unwrap();
-        assert!(
-            miss.prompt_tokens_details.is_some(),
-            "a present but empty details object must survive parsing as Some"
-        );
-
-        let absent: XaiUsage = serde_json::from_value(json!({
-            "prompt_tokens": 2,
-            "completion_tokens": 1
-        }))
-        .unwrap();
-        assert!(
-            absent.prompt_tokens_details.is_none(),
-            "an omitted details object must parse as None"
-        );
+        let details = raw
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.prompt_tokens_details.as_ref())
+            .expect("parsed miss keeps prompt_tokens_details");
+        assert_eq!(details.text_tokens, Some(2));
+        assert_eq!(details.audio_tokens, Some(0));
+        assert_eq!(details.image_tokens, Some(0));
+        assert_eq!(details.cached_tokens, Some(0));
+        let canon = from_xai_chat_response(raw, &empty_repl());
+        assert_eq!(canon.usage.input_tokens, 2);
+        assert_eq!(canon.usage.output_tokens, 1);
+        assert_eq!(canon.usage.cache_read, 0);
+        assert_eq!(canon.usage.reasoning_tokens, 10);
+        assert_eq!(canon.usage.image_tokens, 0);
+        assert_eq!(canon.usage.input_audio_tokens, 0);
 
         let hit: XaiUsage = serde_json::from_value(json!({
             "prompt_tokens": 2,
             "completion_tokens": 1,
-            "prompt_tokens_details": {"cached_tokens": 2}
+            "prompt_tokens_details": {
+                "text_tokens": 2,
+                "audio_tokens": 0,
+                "image_tokens": 0,
+                "cached_tokens": 2
+            }
         }))
         .unwrap();
-
-        assert_eq!(xai_usage_to_canonical(miss).cache_read, 0);
-        assert_eq!(xai_usage_to_canonical(absent).cache_read, 0);
+        let hit_details = hit
+            .prompt_tokens_details
+            .as_ref()
+            .expect("parsed hit keeps prompt_tokens_details");
+        assert_eq!(hit_details.text_tokens, Some(2));
+        assert_eq!(hit_details.audio_tokens, Some(0));
+        assert_eq!(hit_details.image_tokens, Some(0));
+        assert_eq!(hit_details.cached_tokens, Some(2));
         assert_eq!(
             xai_usage_to_canonical(hit).cache_read,
             2,
-            "only a real cached_tokens may raise cache_read"
+            "a non-zero cached_tokens raises cache_read"
         );
     }
 
@@ -3201,6 +3226,7 @@ mod tests {
                 prompt_tokens: Some(5),
                 completion_tokens: Some(2),
                 prompt_tokens_details: Some(XaiPromptDetails {
+                    text_tokens: None,
                     cached_tokens: Some(1),
                     audio_tokens: Some(5),
                     image_tokens: Some(4),
@@ -3330,9 +3356,9 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn grok_prompt_cache_key_reads_across_turns_live() {
         // Live opt-in: two turns with the same prompt_cache_key and a stable
-        // prefix. Grok only reports cached_tokens on a hit (no creation
-        // counter), so turn 2 must show cache_read > 0. Model comes from the
-        // pinned catalog, not a dated id in this test.
+        // prefix. There is no cache-creation counter. A hit reports
+        // cached_tokens greater than 0, so turn 2 must show cache_read > 0.
+        // Model comes from the pinned catalog, not a dated id in this test.
         let _guard = CRED_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if !omni_common::test_support::live_tests_enabled() {
             eprintln!(

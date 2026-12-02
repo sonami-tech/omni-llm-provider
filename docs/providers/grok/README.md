@@ -57,6 +57,16 @@ listing does not prove model availability for other account tiers. Unknown
 model IDs still pass through unchanged, and the existing effort mappings
 remain unchanged. See [capture evidence](CAPTURE.md#2026-11-09-rebaseline).
 
+## Prompt cache
+
+xAI documents a cache miss as `cached_tokens: 0`. On Chat Completions that
+counter is one of four fields on `usage.prompt_tokens_details`: `text_tokens`,
+`audio_tokens`, `image_tokens`, and `cached_tokens`. See
+[xAI prompt caching: usage and pricing](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/usage-and-pricing).
+
+Live calls on this account saw only hits (`cached_tokens` 128 or 1152). A
+server prefix is always cached, so those calls did not return a miss.
+
 ## Reasoning effort
 
 Maps explicit client effort to xAI `low|medium|high`, plus `xhigh` on
