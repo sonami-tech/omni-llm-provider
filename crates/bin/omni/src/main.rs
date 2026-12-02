@@ -4174,6 +4174,17 @@ mod tests {
         .expect("codex entry")
     }
 
+    fn codex_entry_with_chatgpt_hosts(base_url: &str, ws_base_url: &str) -> ProviderEntry {
+        let provider = provider_codex::CodexProvider::new()
+            .expect("codex provider")
+            .with_chatgpt_hosts_for_test(base_url, ws_base_url);
+        entry_from_bootstrap(
+            "codex",
+            provider_codex::from_provider(provider).expect("codex bootstrap"),
+        )
+        .expect("codex entry")
+    }
+
     fn live_grok_entry() -> ProviderEntry {
         entry_from_bootstrap(
             "grok",
@@ -6096,6 +6107,8 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tc\",\"status
         // WHY: issue #53. The ChatGPT WebSocket path drops a caller output cap.
         // The shipped handlers must warn once and set x-omni-dropped, including
         // on upstream errors. REST must forward the cap and emit neither signal.
+        // A request with no cap, on Chat and on Responses, emits neither.
+        // Issue #54: this test injects the fake ChatGPT hosts into the provider.
         // The split is the transport.
         let _guard = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (ws_base, ws_bodies) = spawn_cap_ws_server().await;
@@ -6145,22 +6158,17 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rest\",\"stat
             ("CODEX_API_KEY", None),
             ("OPENAI_API_KEY", None),
             ("CODEX_ACCESS_TOKEN", None),
-            (
-                "OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST",
-                Some(models.uri().as_str()),
-            ),
-            (
-                "OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST",
-                Some(ws_base.as_str()),
-            ),
         ]);
         let _ws_home = TempCodexHome::install_with(
             r#"model = "gpt-5.5""#,
             Some(r#"{"tokens":{"access_token":"eyJ-test-oauth","account_id":"acct-test"}}"#),
         );
         let mut map = HashMap::new();
-        map.insert("codex".into(), codex_entry());
-        let state = state_with(map);
+        map.insert(
+            "codex".into(),
+            codex_entry_with_chatgpt_hosts(models.uri().as_str(), ws_base.as_str()),
+        );
+        let mut state = state_with(map);
 
         let expect_drop = async |route: &str, requested: u32, resp: Response| {
             assert_eq!(resp.status(), StatusCode::OK, "{route} status");
@@ -6277,6 +6285,14 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rest\",\"stat
         let _ = axum::body::to_bytes(quiet.into_body(), 1 << 20)
             .await
             .unwrap();
+        let quiet_responses = call_responses_handler(state.clone(), responses(None, false))
+            .await
+            .expect("ws responses without cap");
+        assert_eq!(quiet_responses.status(), StatusCode::OK);
+        assert_no_output_cap_header(&quiet_responses);
+        let _ = axum::body::to_bytes(quiet_responses.into_body(), 1 << 20)
+            .await
+            .unwrap();
         logs_assert(|lines| {
             let n = cap_warning_lines(lines).len();
             if n == 6 {
@@ -6289,7 +6305,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rest\",\"stat
         });
 
         let frames = ws_bodies.lock().unwrap_or_else(|p| p.into_inner());
-        assert_eq!(frames.len(), 7, "one websocket frame per ws request");
+        assert_eq!(frames.len(), 8, "one websocket frame per ws request");
         for frame in frames.iter() {
             assert!(frame.get("max_output_tokens").is_none(), "{frame}");
             assert!(frame.get("max_completion_tokens").is_none(), "{frame}");
@@ -6297,14 +6313,15 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rest\",\"stat
         }
         drop(frames);
 
-        // Connect fails after the cap is removed. Chat and Responses must
-        // still warn and set the header on the error response.
-        unsafe {
-            std::env::set_var(
-                "OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST",
-                "http://127.0.0.1:1",
-            );
-        }
+        // Connect fails after the cap is removed. Rebuild the provider with a
+        // dead WebSocket host. Chat and Responses must still warn and set the
+        // header on the error response.
+        let mut map = HashMap::new();
+        map.insert(
+            "codex".into(),
+            codex_entry_with_chatgpt_hosts(models.uri().as_str(), "http://127.0.0.1:1"),
+        );
+        state = state_with(map);
         let expect_drop_error = async |route: &str, requested: u32, resp: Response| {
             assert_eq!(
                 resp.status(),
@@ -6385,16 +6402,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rest\",\"stat
         });
         drop(_ws_home);
 
-        unsafe {
-            std::env::set_var(
-                "OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST",
-                "http://127.0.0.1:1",
-            );
-            std::env::set_var(
-                "OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST",
-                "http://127.0.0.1:1",
-            );
-        }
+        // A mistaken ChatGPT path must fail on this dead host, not on chatgpt.com.
+        let mut map = HashMap::new();
+        map.insert(
+            "codex".into(),
+            codex_entry_with_chatgpt_hosts("http://127.0.0.1:1", "http://127.0.0.1:1"),
+        );
+        state = state_with(map);
         let _rest_home = TempCodexHome::install_with(
             &format!(
                 r#"

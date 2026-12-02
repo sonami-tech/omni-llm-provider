@@ -98,6 +98,10 @@ pub struct CodexProvider {
     client: Client,
     /// Pinned Codex CLI version string (for UA/headers).
     version: &'static str,
+    /// ChatGPT HTTP host for the models preflight.
+    chatgpt_base_url: String,
+    /// ChatGPT WebSocket host for `response.create`.
+    chatgpt_ws_base_url: String,
 }
 
 impl CodexProvider {
@@ -111,7 +115,51 @@ impl CodexProvider {
         Ok(Self {
             client,
             version: CODEX_VERSION,
+            chatgpt_base_url: CONSERVATIVE_CHATGPT_BASE_URL.to_string(),
+            chatgpt_ws_base_url: CONSERVATIVE_CHATGPT_BASE_URL.to_string(),
         })
+    }
+
+    /// Point the ChatGPT HTTP and WebSocket hosts at stand-ins before a call.
+    /// [`Self::new`] stores the built-in host and does not read an environment
+    /// variable for it. A started program keeps that host.
+    pub fn with_chatgpt_hosts_for_test(
+        mut self,
+        base_url: impl Into<String>,
+        ws_base_url: impl Into<String>,
+    ) -> Self {
+        self.chatgpt_base_url = trim_chatgpt_base(base_url.into());
+        self.chatgpt_ws_base_url = trim_chatgpt_base(ws_base_url.into());
+        self
+    }
+
+    fn chatgpt_models_url(&self) -> Result<Url, ProviderError> {
+        let mut url = Url::parse(&self.chatgpt_base_url)
+            .map_err(|e| ProviderError::Auth(format!("invalid Codex conservative URL: {e}")))?;
+        url.set_path("/backend-api/codex/models");
+        url.query_pairs_mut()
+            .append_pair("client_version", self.version);
+        Ok(url)
+    }
+
+    fn chatgpt_responses_ws_url(&self) -> Result<String, ProviderError> {
+        let mut url = Url::parse(&self.chatgpt_ws_base_url)
+            .map_err(|e| ProviderError::Auth(format!("invalid Codex conservative URL: {e}")))?;
+        let scheme = match url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            other => {
+                return Err(ProviderError::Auth(format!(
+                    "unsupported Codex conservative scheme {other:?}"
+                )));
+            }
+        };
+        url.set_scheme(scheme).map_err(|_| {
+            ProviderError::Auth("invalid Codex conservative WebSocket scheme".into())
+        })?;
+        url.set_path("/backend-api/codex/responses");
+        url.set_query(None);
+        Ok(url.to_string())
     }
 
     /// The model catalog for the active pin.
@@ -313,7 +361,7 @@ impl CodexProvider {
         config: CodexRequestConfig,
     ) -> Result<CanonicalStream, ProviderError> {
         let mut auth = config.chatgpt_auth().await?;
-        let models_url = config.conservative_models_url(self.version)?;
+        let models_url = self.chatgpt_models_url()?;
         let mut headers = conservative_codex_headers(self.version, &auth)?;
         let mut redactor = CodexErrorRedactor::for_secrets([auth.access_token.clone()]);
 
@@ -364,7 +412,7 @@ impl CodexProvider {
         // Success body is unused. Do not unbounded-read it.
         drop(preflight);
 
-        let ws_url = config.conservative_responses_ws_url()?;
+        let ws_url = self.chatgpt_responses_ws_url()?;
         let body = codex_response_create_body(&req)?;
         // The routing hint and turn metadata name the model and effort that
         // the response.create frame actually sends.
@@ -1061,34 +1109,6 @@ impl CodexRequestConfig {
         access && account
     }
 
-    fn conservative_models_url(&self, version: &str) -> Result<Url, ProviderError> {
-        let mut url = Url::parse(&conservative_chatgpt_base_url())
-            .map_err(|e| ProviderError::Auth(format!("invalid Codex conservative URL: {e}")))?;
-        url.set_path("/backend-api/codex/models");
-        url.query_pairs_mut().append_pair("client_version", version);
-        Ok(url)
-    }
-
-    fn conservative_responses_ws_url(&self) -> Result<String, ProviderError> {
-        let mut url = Url::parse(&conservative_chatgpt_ws_base_url())
-            .map_err(|e| ProviderError::Auth(format!("invalid Codex conservative URL: {e}")))?;
-        let scheme = match url.scheme() {
-            "http" => "ws",
-            "https" => "wss",
-            other => {
-                return Err(ProviderError::Auth(format!(
-                    "unsupported Codex conservative scheme {other:?}"
-                )));
-            }
-        };
-        url.set_scheme(scheme).map_err(|_| {
-            ProviderError::Auth("invalid Codex conservative WebSocket scheme".into())
-        })?;
-        url.set_path("/backend-api/codex/responses");
-        url.set_query(None);
-        Ok(url.to_string())
-    }
-
     async fn headers(&self) -> Result<header::HeaderMap, ProviderError> {
         let mut headers = header::HeaderMap::new();
         for (name, value) in &self.http_headers {
@@ -1290,23 +1310,8 @@ fn is_default_openai_base(base_url: &str) -> bool {
         .is_some_and(|url| url.as_str().trim_end_matches('/') == DEFAULT_OPENAI_BASE_URL)
 }
 
-// `cfg(test)` covers this crate's own tests. `test-support` covers the
-// server binary's tests, which compile this crate as a normal dependency.
-// `cargo run` does not enable the feature, so a debug server ignores it.
-fn conservative_chatgpt_base_url() -> String {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(base) = env_nonempty("OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST") {
-        return base.trim_end_matches('/').to_string();
-    }
-    CONSERVATIVE_CHATGPT_BASE_URL.to_string()
-}
-
-fn conservative_chatgpt_ws_base_url() -> String {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(base) = env_nonempty("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST") {
-        return base.trim_end_matches('/').to_string();
-    }
-    conservative_chatgpt_base_url()
+fn trim_chatgpt_base(url: String) -> String {
+    url.trim_end_matches('/').to_string()
 }
 
 impl AuthCommand {
@@ -2421,8 +2426,6 @@ mod tests {
         old_omni_auth_token: Option<std::ffi::OsString>,
         old_omni_api_key: Option<std::ffi::OsString>,
         old_omni_custom_headers: Option<std::ffi::OsString>,
-        old_conservative_base_url: Option<std::ffi::OsString>,
-        old_conservative_ws_base_url: Option<std::ffi::OsString>,
     }
 
     impl TempCodexHome {
@@ -2448,10 +2451,6 @@ mod tests {
             let old_omni_auth_token = std::env::var_os("OMNI_CODEX_AUTH_TOKEN");
             let old_omni_api_key = std::env::var_os("OMNI_CODEX_API_KEY");
             let old_omni_custom_headers = std::env::var_os("OMNI_CODEX_CUSTOM_HEADERS");
-            let old_conservative_base_url =
-                std::env::var_os("OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST");
-            let old_conservative_ws_base_url =
-                std::env::var_os("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST");
             unsafe {
                 std::env::set_var("CODEX_HOME", &path);
                 std::env::remove_var("CODEX_API_KEY");
@@ -2465,8 +2464,6 @@ mod tests {
                 std::env::remove_var("OMNI_CODEX_AUTH_TOKEN");
                 std::env::remove_var("OMNI_CODEX_API_KEY");
                 std::env::remove_var("OMNI_CODEX_CUSTOM_HEADERS");
-                std::env::remove_var("OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST");
-                std::env::remove_var("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST");
             }
             Self {
                 path,
@@ -2482,8 +2479,6 @@ mod tests {
                 old_omni_auth_token,
                 old_omni_api_key,
                 old_omni_custom_headers,
-                old_conservative_base_url,
-                old_conservative_ws_base_url,
             }
         }
     }
@@ -2538,14 +2533,6 @@ mod tests {
                 match &self.old_omni_custom_headers {
                     Some(v) => std::env::set_var("OMNI_CODEX_CUSTOM_HEADERS", v),
                     None => std::env::remove_var("OMNI_CODEX_CUSTOM_HEADERS"),
-                }
-                match &self.old_conservative_base_url {
-                    Some(v) => std::env::set_var("OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST", v),
-                    None => std::env::remove_var("OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST"),
-                }
-                match &self.old_conservative_ws_base_url {
-                    Some(v) => std::env::set_var("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST", v),
-                    None => std::env::remove_var("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST"),
                 }
             }
             let _ = std::fs::remove_dir_all(&self.path);
@@ -3813,6 +3800,94 @@ requires_openai_auth = false
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
+    async fn chatgpt_hosts_follow_injection_not_deleted_env_vars() {
+        // WHY: issue #54. The deleted env vars must not redirect a provider
+        // built with `new`. `send` uses a fake host only after the test injects
+        // it. Calling `send` on the plain provider would contact chatgpt.com.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let decoy = MockServer::start().await;
+        let _env = EnvRestore::set(&[
+            (
+                "OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST",
+                Some(decoy.uri()),
+            ),
+            (
+                "OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST",
+                Some(decoy.uri()),
+            ),
+        ]);
+        assert_eq!(
+            std::env::var("OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST").unwrap(),
+            decoy.uri()
+        );
+        assert_eq!(
+            std::env::var("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST").unwrap(),
+            decoy.uri()
+        );
+        assert_eq!(
+            CONSERVATIVE_CHATGPT_BASE_URL,
+            "https://chatgpt.com/backend-api/codex"
+        );
+        let plain = CodexProvider::new().unwrap();
+        let models = plain.chatgpt_models_url().unwrap();
+        assert_eq!(
+            models.as_str(),
+            format!("https://chatgpt.com/backend-api/codex/models?client_version={CODEX_VERSION}")
+        );
+        assert_eq!(
+            plain.chatgpt_responses_ws_url().unwrap(),
+            "wss://chatgpt.com/backend-api/codex/responses"
+        );
+
+        let _home = TempCodexHome::new(
+            r#"
+model = "gpt-5.5"
+"#,
+            Some(
+                r#"{"OPENAI_API_KEY":"sk-rest","tokens":{"access_token":"eyJ-test-oauth","account_id":"acct-test"}}"#,
+            ),
+        );
+        let (ws_base_url, body_rx) = spawn_codex_ws_server().await;
+        let models_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/backend-api/codex/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "models": [{"slug": "gpt-5.5", "prefer_websockets": true}]
+            })))
+            .expect(1)
+            .mount(&models_server)
+            .await;
+        let provider = CodexProvider::new()
+            .unwrap()
+            .with_chatgpt_hosts_for_test(models_server.uri(), &ws_base_url);
+        let resp = provider
+            .send(CanonicalRequest {
+                model: "gpt-5.5".into(),
+                messages: vec![CanonicalMessage {
+                    role: "user".into(),
+                    content: CanonicalContent::Text("hi".into()),
+                }],
+                reasoning: Some(CanonicalReasoning {
+                    effort: Some("max".into()),
+                    budget_tokens: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "Hello");
+        assert!(
+            decoy.received_requests().await.unwrap().is_empty(),
+            "deleted env vars must not receive ChatGPT traffic"
+        );
+        assert_eq!(models_server.received_requests().await.unwrap().len(), 1);
+        let body = body_rx.await.unwrap();
+        assert_eq!(body["type"], "response.create");
+        assert_eq!(body["model"], "gpt-5.5");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn conservative_send_uses_models_preflight_ws_and_shared_parser() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (ws_base_url, body_rx) = spawn_codex_ws_server().await;
@@ -3837,17 +3912,13 @@ model = "gpt-5.5"
             .expect(1)
             .mount(&models_server)
             .await;
-        unsafe {
-            std::env::set_var(
-                "OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST",
-                models_server.uri(),
-            );
-            std::env::set_var("OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST", &ws_base_url);
-        }
 
         // No mode flag: ChatGPT OAuth tokens + default OpenAI-shaped config
-        // auto-select the CLI-parity WebSocket path.
-        let provider = CodexProvider::new().unwrap();
+        // auto-select the CLI-parity WebSocket path. The test injects the
+        // stand-in hosts; production `new` does not.
+        let provider = CodexProvider::new()
+            .unwrap()
+            .with_chatgpt_hosts_for_test(models_server.uri(), &ws_base_url);
         let resp = provider
             .send(CanonicalRequest {
                 model: "gpt-5.5".into(),
@@ -3929,17 +4000,9 @@ model = "gpt-5.5"
             .mount(&models_server)
             .await;
         let ws_base = format!("http://{addr}");
-        let _env = EnvRestore::set(&[
-            (
-                "OMNI_CODEX_CONSERVATIVE_BASE_URL_FOR_TEST",
-                Some(models_server.uri()),
-            ),
-            (
-                "OMNI_CODEX_CONSERVATIVE_WS_BASE_URL_FOR_TEST",
-                Some(ws_base),
-            ),
-        ]);
-        let provider = CodexProvider::new().unwrap();
+        let provider = CodexProvider::new()
+            .unwrap()
+            .with_chatgpt_hosts_for_test(models_server.uri(), ws_base);
         let err = match provider
             .send_stream(CanonicalRequest {
                 model: "gpt-5.5".into(),
