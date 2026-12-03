@@ -174,20 +174,25 @@ source is `codex debug models --bundled` (`visibility=list` slugs). A custom
 Responses `base_url` is not a reason to skip. If that command fails or lists
 no models, stop. Do not keep the previous pin's catalog.
 
-The 2026-11-09 clean-HOME general capture used the installed Codex CLI and
+The 2026-12-02 clean-HOME general capture used Codex CLI 0.173.0 and
 completed `POST /responses` on the configured custom endpoint with HTTP 200
 and a `response.completed` event whose response status was `completed`.
-The installed version and fresh bundled catalog are unchanged: nine visible
-slugs, sorted by priority for Omni's catalog and default. The bundled dump's
-array order is not priority order. The active version, catalog ids, and aliases
-remain defined by `CODEX_VERSION` and `CODEX_CATALOG` in
-`crates/provider-codex/src/lib.rs`. The `gpt` alias follows the configured model
-when the config names one. Hidden Daybreak and auto-review slugs stay excluded.
+The fresh bundled catalog has eleven `visibility=list` slugs, sorted by
+priority for Omni's catalog and default. Priority 1 is `gpt-6.2-sol`.
+`gpt-6.2-astra` is new. The bundled dump's array order is not priority
+order. The active version, catalog ids, and aliases remain defined by
+`CODEX_VERSION` and `CODEX_CATALOG` in `crates/provider-codex/src/lib.rs`.
+Family aliases name the newest slug in each family: `sol` and the empty-home
+`gpt` alias select `gpt-6.2-sol`, `astra` selects `gpt-6.2-astra`, and
+`terra` still selects `gpt-6.1-terra`. The `gpt` alias follows the configured
+model when the config names one. Hidden Daybreak and auto-review slugs stay
+excluded.
 
 The REST capture reconfirmed the UA's Ubuntu 26.4.0 shape,
 `originator: codex_exec`, and `x-codex-beta-features: remote_compaction_v2`.
-Its `version`, `openai-beta`, and `x-codex-routing-hint` headers were absent.
-Those absences on a custom REST route do not prove a built-in WebSocket change.
+The UA version is `0.173.0`. Its `version`, `openai-beta`, and
+`x-codex-routing-hint` headers were absent. Those absences on a custom REST
+route do not prove a built-in WebSocket change.
 
 The separate 2026-11-07 isolated local probe used fake ChatGPT auth, a loopback
 custom provider, and blocked external proxy traffic. It recorded WebSocket
@@ -197,40 +202,38 @@ has 22 actual-turn keys, including `root_turn_id`, `turn_trigger`, and
 `turn_started_at_unix_ms`; these stay outside Omni's synthetic prewarm metadata.
 No new WebSocket probe was run.
 
-Both the prior local probe and fresh live REST capture reported
-`sandbox: "seccomp"` and `node_repl_auto_review_required: true`; the other
-synthetic flags still match. The prior local probe used
+The fresh live REST capture reported `sandbox: "seccomp"`. The configured
+model was `gpt-6-luna`, and that request sent
+`node_repl_auto_review_required: false`, matching that slug's bundled flag.
+The bundled catalog sets the same flag true on the `gpt-6.2` and `gpt-6.1`
+slugs. Omni keeps one stand-in value, `true`, and does not vary it per model.
+The other synthetic flags still match. The prior local probe used
 `sandbox_mode: "read-only"`; the configured live REST capture used
-`"workspace-write"`. Omni keeps its read-only stand-in. Request bodies keep
-the existing shape-only contract and omit CLI session data and preferences.
-The captured CLI sent the Responses-lite header and configured reasoning/text
-preferences; Omni still does not inject these CLI defaults.
+`"workspace-write"`. Omni keeps its read-only stand-in. The captured body
+added `client_metadata`, `parallel_tool_calls`, `text`, and `tool_choice`.
+Request bodies keep the existing shape-only contract and omit CLI session
+data and preferences. The captured CLI sent the Responses-lite header and
+configured reasoning/text preferences; Omni still does not inject these CLI
+defaults.
 
-**Verification limit:** the machine has no ChatGPT OAuth login. The local
-custom-provider probe confirms emitted upgrade shape, not current built-in
-ChatGPT routing requirements or live acceptance. The `version` and
-`x-codex-routing-hint` upgrade headers were absent on the local custom route;
-Omni retains them from the 0.161.0 built-in live evidence rather than inferring
-a built-in change from that route. OAuth refresh traffic was not captured;
-its existing UA stays unchanged. The configured stored API key was staged
-in tmpfs; no ambient env key was forwarded and no host approval override was
-set. Custom/API-key REST continues to send configured headers and auth only,
-with no CLI headers or cookie. All raw flows, staged auth/config, and clean-HOME
-files were held on tmpfs and deleted after evidence extraction. The CLI also
-made plugin and telemetry requests; these are not inference or OAuth refresh
-proof.
-
-The rebuilt isolated Omni server completed Chat Completions, Responses, and
-translated Anthropic Messages requests, streaming and non-streaming, for eight
-of the nine bundled models (48 calls). The configured custom gateway rejected
-`gpt-5.5` on all six paths with an upstream 404 describing retirement from
-Codex with ChatGPT sign-in. This is route-specific availability evidence;
-`gpt-5.5` stays in Omni's catalog because the required bundled listing still
-marks it visible. No direct built-in ChatGPT acceptance was tested.
+**Verification limit:** `auth.json` selects ChatGPT sign-in, and the config
+selects a custom Responses provider. This capture followed that provider, so
+it does not prove current built-in ChatGPT WebSocket requirements or live
+acceptance. The `version` and `x-codex-routing-hint` headers were absent on
+this custom route. Omni retains them from the 0.161.0 built-in live evidence
+rather than inferring a built-in change from this route. OAuth refresh
+traffic was not captured; its existing UA stays unchanged. No ambient env
+key was forwarded and no host approval override was set. Staged config and
+auth stayed on tmpfs and were deleted after evidence extraction. The CLI
+also made plugin and telemetry requests; these are not inference or OAuth
+refresh proof. This pass did not repeat the isolated Omni live matrix.
+`gpt-5.5` stays in the catalog because the bundled listing still marks it
+visible. `use_responses_lite` is false only for `gpt-5.5`.
 
 **Separate behavior follow-up:** the fresh bundled catalog supports `max` on
-several models and `ultra` on some models. Omni still maps `max` to `high` and
-rejects `ultra`. This rebaseline does not change that reasoning-effort policy.
+the listed models and `ultra` on every listed model except `gpt-6-luna`,
+`gpt-5.6-luna`, and `gpt-5.5`. Omni still maps `max` to `high` and rejects
+`ultra`. This rebaseline does not change that reasoning-effort policy.
 
 ```sh
 python3 -m tools.capture catalog --provider codex

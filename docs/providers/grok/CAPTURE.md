@@ -219,6 +219,37 @@ staged credentials stayed on tmpfs and were removed after inspection. No
 refresh capture, credential-refresh UA change, installation, or shared
 service change was made.
 
+### 2026-12-02 rebaseline
+
+The clean-HOME general capture used grok-shell 1.0.98 (`11c359439e88`,
+stable). Official `GET /v1/models` on `cli-chat-proxy.grok.com` returned
+HTTP 200 with four ids, in order: `grok-4.7`, `grok-4.7-build-fast`,
+`grok-4.6`, and `grok-4.5`. Each advertises high as the default effort.
+`grok-4.7`, `grok-4.7-build-fast`, and `grok-4.6` also list `xhigh`.
+`grok-4.5` lists `low`, `medium`, and `high`. The no-`--model` request
+selected `grok-4.7`.
+
+The main inference request returned HTTP 200 and a `response.completed`
+event. Reasoning was high with a concise summary. Usage was present. This
+establishes CLI completion, not an Omni live smoke result and not
+cache-miss behavior.
+
+UA is `grok-shell/1.0.98 (linux; x86_64)` and client-version is `1.0.98`.
+The fixed token-auth value `xai-grok-cli`, authenticate-response, client
+identifier, headless mode, model override, and SSE accept headers are
+unchanged. The OIDC user-id header was present. Existing omissions of CLI
+session, trace, compaction, and loop-guard headers remain unchanged. The
+main body keeps `include`, `input`, `model`, `prompt_cache_key`,
+`reasoning`, `store`, `stream`, and `tools`.
+
+The catalog follows the fresh listing. The alias `grok` still selects
+`grok-4.7`. Unknown model passthrough and existing effort mappings are
+unchanged. This is evidence for the captured account, not a paid-tier or
+global inventory.
+
+Raw flows, extracts, CLI output, and staged credentials stayed on tmpfs
+and were removed after inspection. No refresh capture was run.
+
 ### Custom endpoint override
 
 `OMNI_GROK_BASE_URL` (and legacy `GROK_MODELS_BASE_URL`) switches to an

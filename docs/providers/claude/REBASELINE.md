@@ -148,28 +148,27 @@ as `tools.capture` (for example `uv run --with mitmproxy python -m tools.capture
 
 ## Current Capture
 
-The 2026-11-09 clean-HOME capture used Claude Code 2.1.321. All ten
-requests (default, Mythos 5.2, Mythos 5.1, explicit Fable 5.2, `fable`,
-Fable 5.1, Fable 5, Opus, Sonnet, and Haiku) returned HTTP 200, completed
-with `message_stop` and `end_turn`, and replied `OK`.
+The 2026-12-02 clean-HOME capture used Claude Code 2.1.334. All nine
+requests (default, Mythos 5.2, Mythos 5.1, `fable`, Fable 5.1, Fable 5,
+Opus, Sonnet, and Haiku) returned HTTP 200, completed with `message_stop`
+and `end_turn`, and replied `OK`.
 
-The `fable` alias resolves to Fable 5.2. Omni's `mythos` alias now selects
+The `fable` alias resolves to Fable 5.2. Omni's `mythos` alias selects
 Mythos 5.2. Both 5.2 models have captured defaults of 128000 output tokens
 and medium effort, with the same beta list as Opus. Mythos 5.1 and explicit
 Fable 5 omit `per-turn-control-2026-07-01`; Fable 5.1 retains it. The older
 Fable/Mythos defaults remain 64000/high. Explicit Fable 5 remains an
-unadvertised pass-through target with freshly confirmed overrides.
+unadvertised pass-through target. Haiku still uses the same beta members
+as Opus, with `claude-code-20250219` after `context-management-2025-06-27`.
 
-The SDK, runtime, Anthropic version, system identity, other model defaults,
-and no-cch billing shape remain unchanged. Exact captured header bytes are
-recorded in `tools/providers/claude/fingerprint/BASELINE_HEADERS.md` and the
-fingerprint golden tests. Catalog and defaults are defined in
+The SDK (`0.128.0`), runtime (`v26.12.1`), Anthropic version, system
+identity (62-character preamble), model defaults, and no-cch billing shape
+remain unchanged. The billing suffix for prompt `Say OK` is `644`. Exact
+captured header bytes are recorded in
+`tools/providers/claude/fingerprint/BASELINE_HEADERS.md` and the fingerprint
+golden tests. Catalog and defaults are defined in
 `crates/provider-claude/src/models.rs` and
 `crates/provider-claude/src/fingerprint.rs`.
 
-The rebuilt isolated Omni server completed all three inbound APIs, with
-streaming and non-streaming requests, for every advertised Claude model
-and explicit Fable 5 (48 calls). The `fable` and `mythos` aliases also
-completed Chat Completions requests. Both 5.2 models returned positive
-native token counts. These checks prove basic request/response acceptance;
-tool, media, and cache behavior were not live-tested in this pass.
+This pass did not repeat the isolated Omni live matrix. The CLI capture is
+the pin evidence. Tool, media, and cache behavior were not live-tested.

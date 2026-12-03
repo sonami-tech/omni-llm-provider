@@ -3516,9 +3516,9 @@ mod tests {
         assert!(text.contains("claude-sonnet-5-5"));
         assert!(text.contains("grok=["));
         assert!(text.contains("grok-4.7"));
-        assert!(!text.contains("grok-4.7-build-fast"));
-        assert!(!text.contains("grok-4.6"));
-        assert!(!text.contains("grok-4.5"));
+        assert!(text.contains("grok-4.7-build-fast"));
+        assert!(text.contains("grok-4.6"));
+        assert!(text.contains("grok-4.5"));
         assert!(
             !text.contains("grok-composer-2.5-fast"),
             "composer is no longer advertised: {text}"
@@ -7280,10 +7280,10 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             ids.iter().any(|id| id == "grok-4.7"),
             "grok default catalog entry missing: {ids:?}"
         );
-        for absent in ["grok-4.7-build-fast", "grok-4.6", "grok-4.5"] {
+        for present in ["grok-4.7-build-fast", "grok-4.6", "grok-4.5"] {
             assert!(
-                !ids.iter().any(|id| id == absent),
-                "unlisted Grok model advertised: {ids:?}"
+                ids.iter().any(|id| id == present),
+                "listed Grok model missing: {ids:?}"
             );
         }
         for added in ["claude-mythos-5-2", "claude-fable-5-2"] {
