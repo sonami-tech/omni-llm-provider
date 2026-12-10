@@ -174,23 +174,25 @@ source is `codex debug models --bundled` (`visibility=list` slugs). A custom
 Responses `base_url` is not a reason to skip. If that command fails or lists
 no models, stop. Do not keep the previous pin's catalog.
 
-The 2026-12-02 clean-HOME general capture used Codex CLI 0.173.0 and
-completed `POST /responses` on the configured custom endpoint with HTTP 200
-and a `response.completed` event whose response status was `completed`.
-The fresh bundled catalog has eleven `visibility=list` slugs, sorted by
-priority for Omni's catalog and default. Priority 1 is `gpt-6.2-sol`.
-`gpt-6.2-astra` is new. The bundled dump's array order is not priority
-order. The active version, catalog ids, and aliases remain defined by
-`CODEX_VERSION` and `CODEX_CATALOG` in `crates/provider-codex/src/lib.rs`.
-Family aliases name the newest slug in each family: `sol` and the empty-home
-`gpt` alias select `gpt-6.2-sol`, `astra` selects `gpt-6.2-astra`, and
-`terra` still selects `gpt-6.1-terra`. The `gpt` alias follows the configured
-model when the config names one. Hidden Daybreak and auto-review slugs stay
-excluded.
+The 2026-12-09 clean-HOME general capture used Codex CLI 0.175.0.
+`POST /responses` on the configured custom endpoint returned HTTP 200 and
+the CLI exited 0. The saved extract was capped before the terminal SSE
+event. The fresh bundled catalog still has eleven `visibility=list` slugs,
+sorted by priority for Omni's catalog and default. Priority 1 is
+`gpt-6.2-sol`. Membership and priority order are unchanged. The bundled
+dump's array order is not priority order. The active version, catalog ids,
+and aliases remain defined by `CODEX_VERSION` and `CODEX_CATALOG` in
+`crates/provider-codex/src/lib.rs`. Family aliases name the newest slug in
+each family: `sol` and the empty-home `gpt` alias select `gpt-6.2-sol`,
+`astra` selects `gpt-6.2-astra`, and `terra` still selects `gpt-6.1-terra`.
+The `gpt` alias follows the configured model when the config names one.
+Hidden Daybreak and auto-review slugs stay excluded.
 
 The REST capture reconfirmed the UA's Ubuntu 26.4.0 shape,
 `originator: codex_exec`, and `x-codex-beta-features: remote_compaction_v2`.
-The UA version is `0.173.0`. Its `version`, `openai-beta`, and
+The UA version is `0.175.0`. The CLI also sent
+`x-codex-exclude-stream-fields` and `x-codex-exclude`. Omni does not send
+those CLI stream-shaping headers. Its `version`, `openai-beta`, and
 `x-codex-routing-hint` headers were absent. Those absences on a custom REST
 route do not prove a built-in WebSocket change.
 
@@ -230,10 +232,11 @@ refresh proof. This pass did not repeat the isolated Omni live matrix.
 `gpt-5.5` stays in the catalog because the bundled listing still marks it
 visible. `use_responses_lite` is false only for `gpt-5.5`.
 
-**Separate behavior follow-up:** the fresh bundled catalog supports `max` on
-the listed models and `ultra` on every listed model except `gpt-6-luna`,
-`gpt-5.6-luna`, and `gpt-5.5`. Omni still maps `max` to `high` and rejects
-`ultra`. This rebaseline does not change that reasoning-effort policy.
+**Separate behavior follow-up:** the fresh bundled catalog lists `xhigh` on
+every visibility=list slug. It lists `max` on every listed slug except
+`gpt-5.5`, and `ultra` on every listed slug except `gpt-6-luna`,
+`gpt-5.6-luna`, and `gpt-5.5`. Omni already forwards `xhigh`, maps `max` to
+`high`, and rejects `ultra`. This rebaseline does not change that mapping.
 
 ```sh
 python3 -m tools.capture catalog --provider codex

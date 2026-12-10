@@ -44,12 +44,12 @@ Capture and refresh-capture work uses `python3 -m tools.capture`; see
 
 ## Current catalog
 
-The 2026-12-02 clean-HOME general capture used the installed grok-shell
-1.0.98. Official `GET /v1/models` returned HTTP 200 with `grok-4.7`,
-`grok-4.7-build-fast`, `grok-4.6`, and `grok-4.5`, in that order. The
-no-model inference request selected `grok-4.7`. Main inference completed
-with HTTP 200 and `response.completed`. Fixed header values and body shape
-still match the active pin. UA is `grok-shell/1.0.98 (linux; x86_64)`.
+The 2026-12-09 clean-HOME general capture used the installed grok-shell
+1.0.106 (`f5c6f2a85b5a`, stable). Official `GET /v1/models` returned HTTP 200
+with `grok-4.7`, `grok-4.7-build-fast`, `grok-4.6`, and `grok-4.5`, in that
+order. The no-model inference request selected `grok-4.7`. The responses
+POST returned HTTP 200 and the CLI exited 0. Fixed header values and body
+shape still match the active pin. UA is `grok-shell/1.0.106 (linux; x86_64)`.
 
 The catalog follows that fresh listing. Source of truth is `GROK_CATALOG`
 in `crates/provider-grok/src/lib.rs`. The alias `grok` still selects
@@ -57,7 +57,7 @@ in `crates/provider-grok/src/lib.rs`. The alias `grok` still selects
 for other account tiers. Unknown model IDs still pass through unchanged.
 `xhigh` is listed for `grok-4.7`, `grok-4.7-build-fast`, and `grok-4.6`.
 `grok-4.5` lists `low`, `medium`, and `high`. The existing effort mappings
-remain unchanged. See [capture evidence](CAPTURE.md#2026-12-02-rebaseline).
+remain unchanged. See [capture evidence](CAPTURE.md#2026-12-09-rebaseline).
 
 ## Prompt cache
 
