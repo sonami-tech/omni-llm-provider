@@ -188,6 +188,10 @@ each family: `sol` and the empty-home `gpt` alias select `gpt-6.2-sol`,
 The `gpt` alias follows the configured model when the config names one.
 Hidden Daybreak and auto-review slugs stay excluded.
 
+Omni also lists `gpt-6.3-astra` by exact ID. A direct request completed on
+the configured custom Responses gateway. Built-in ChatGPT support remains
+unverified, so the bundled aliases and default stay unchanged.
+
 The REST capture reconfirmed the UA's Ubuntu 26.4.0 shape,
 `originator: codex_exec`, and `x-codex-beta-features: remote_compaction_v2`.
 The UA version is `0.177.1`. The CLI also sent

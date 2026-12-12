@@ -63,12 +63,10 @@ const CONSERVATIVE_WINDOW_ID: &str = "00000000-0000-4000-8000-000000000000:0";
 const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 const DEFAULT_AUTH_COMMAND_TIMEOUT_MS: u64 = 5_000;
 
-// Codex catalog from `codex debug models --bundled` on CLI 0.177.1 (2026-12-11).
-// Visibility=list slugs only, in priority order. The priority-1 slug is the
-// default; family aliases name the newest model in each family. The dump has
-// no alias field. Hidden slugs stay out of the caller catalog. If this listing
-// cannot be read, rebaseline must fail; do not keep a previous pin's catalog.
-// Custom Responses base_url does not change this source.
+// Baseline: `codex debug models --bundled` on CLI 0.177.1 (2026-12-11).
+// Bundled visibility=list slugs are in priority order. Priority 1 is the
+// default. Family aliases follow the bundled catalog. A rebaseline requires
+// a fresh bundled listing even with a custom Responses endpoint.
 /// Pinned Codex CLI version (UA + header fingerprint). Single live pin.
 pub const CODEX_VERSION: &str = "0.177.1";
 
@@ -76,6 +74,8 @@ pub const CODEX_VERSION: &str = "0.177.1";
 const CODEX_CATALOG: &[CatalogModel] = &[
     CatalogModel::new("gpt-6.2-sol", &["gpt", "sol"]),
     CatalogModel::new("gpt-6.2-astra", &["astra"]),
+    // Verified on custom Responses REST only. Keep the bundled family alias.
+    CatalogModel::new("gpt-6.3-astra", &[]),
     CatalogModel::new("gpt-6.1-terra", &["terra"]),
     CatalogModel::new("gpt-6.1-sol", &[]),
     CatalogModel::new("gpt-6-astra", &[]),
@@ -2754,9 +2754,8 @@ model = "gpt-native"
 
     #[test]
     fn active_catalog_advertises_verified_models_alongside_configured() {
-        // WHY: /v1/models must surface the verified single-pin catalog (gpt-6.2
-        // sol/astra, gpt-6.1 sol/terra, gpt-6 astra/sol/luna, the 5.6 family,
-        // and still-listed 5.5) AND the actually-configured model.
+        // Model discovery includes the configured model and the verified
+        // catalog, including the gateway-verified Astra 6.3 exact ID.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempCodexHome::new(r#"model = "gpt-configured""#, None);
         // Clear any OMNI override from a prior test in the shared process.
@@ -2767,7 +2766,12 @@ model = "gpt-native"
         let provider = CodexProvider::new().unwrap();
         let ids: Vec<String> = provider.models_list().into_iter().map(|m| m.id).collect();
         assert_eq!(ids.first().map(String::as_str), Some("gpt-configured"));
-        assert_eq!(ids.len(), 12, "configured model plus eleven visible slugs");
+        assert_eq!(
+            ids.len(),
+            13,
+            "configured model plus twelve catalog entries"
+        );
+        assert!(ids.iter().any(|id| id == "gpt-6.3-astra"), "ids: {ids:?}");
         assert!(ids.iter().any(|id| id == "gpt-6.2-sol"), "ids: {ids:?}");
         assert!(ids.iter().any(|id| id == "gpt-6.2-astra"), "ids: {ids:?}");
         assert!(ids.iter().any(|id| id == "gpt-6.1-sol"), "ids: {ids:?}");
@@ -2809,6 +2813,7 @@ model = "gpt-native"
             [
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
+                "gpt-6.3-astra",
                 "gpt-6.1-terra",
                 "gpt-6.1-sol",
                 "gpt-6-astra",
@@ -2823,10 +2828,8 @@ model = "gpt-native"
     }
 
     #[test]
-    fn family_aliases_point_at_newest_model_in_family() {
-        // WHY (operator decision, #56): each family shorthand names the newest
-        // model in that family, and the default follows the priority-1 slug.
-        // A stale alias would silently route `sol` or `mini` to an older model.
+    fn family_aliases_follow_the_bundled_catalog() {
+        // Keep gateway-only model additions from changing bundled defaults or aliases.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempCodexHome::new("", None);
         let provider = CodexProvider::new().unwrap();
