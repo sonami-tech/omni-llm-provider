@@ -283,6 +283,13 @@ global inventory.
 Raw flows, extracts, CLI output, and staged credentials stayed on tmpfs
 and were removed after inspection. No refresh capture was run.
 
+### 2026-12-11 recheck
+
+A fresh clean-HOME capture confirmed the same CLI version, catalog order,
+fixed headers, and default inference model. The main Responses POST returned
+HTTP 200 and the CLI exited 0. The extract ended before the terminal SSE
+event. Grok keeps its 1.0.106 pin.
+
 ### Custom endpoint override
 
 `OMNI_GROK_BASE_URL` (and legacy `GROK_MODELS_BASE_URL`) switches to an

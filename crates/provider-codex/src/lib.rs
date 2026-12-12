@@ -63,14 +63,14 @@ const CONSERVATIVE_WINDOW_ID: &str = "00000000-0000-4000-8000-000000000000:0";
 const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 const DEFAULT_AUTH_COMMAND_TIMEOUT_MS: u64 = 5_000;
 
-// Codex catalog from `codex debug models --bundled` on CLI 0.175.0 (2026-12-09).
+// Codex catalog from `codex debug models --bundled` on CLI 0.177.1 (2026-12-11).
 // Visibility=list slugs only, in priority order. The priority-1 slug is the
 // default; family aliases name the newest model in each family. The dump has
 // no alias field. Hidden slugs stay out of the caller catalog. If this listing
 // cannot be read, rebaseline must fail; do not keep a previous pin's catalog.
 // Custom Responses base_url does not change this source.
 /// Pinned Codex CLI version (UA + header fingerprint). Single live pin.
-pub const CODEX_VERSION: &str = "0.175.0";
+pub const CODEX_VERSION: &str = "0.177.1";
 
 /// Model catalog for the active pin.
 const CODEX_CATALOG: &[CatalogModel] = &[
@@ -1519,14 +1519,12 @@ fn conservative_codex_headers(
         "user-agent",
         &conservative_user_agent(version),
     )?;
-    // No `x-openai-internal-codex-responses-lite` here. Codex 0.175.0 sends it
-    // only on Responses requests, per model (`use_responses_lite`): as a header
-    // on REST, and as a response.create field on WebSocket. This builder is the
-    // models preflight, which carries no Responses headers.
+    // The models preflight carries no Responses headers. The REST capture
+    // sends `x-openai-internal-codex-responses-lite` only on `/responses`.
     Ok(headers)
 }
 
-/// `x-codex-turn-metadata` for the WebSocket upgrade. The 0.175.0 REST capture
+/// `x-codex-turn-metadata` for the WebSocket upgrade. The 0.177.1 REST capture
 /// kept this key set. The last WebSocket upgrade probe is still the 0.166.0
 /// local probe (outside a git repo: no `workspaces`).
 /// Values are fixed synthetic stand-ins, never real workspace or account data.
@@ -1538,7 +1536,7 @@ fn conservative_turn_metadata(model: &str, reasoning_effort: Option<&str>) -> St
         "session_id": CONSERVATIVE_CLIENT_REQUEST_ID,
         "thread_id": CONSERVATIVE_CLIENT_REQUEST_ID,
         // Codex's root agent path (a CLI constant, not a directory), as sent
-        // in the 0.175.0 capture.
+        // in the 0.177.1 capture.
         "agent_name": "/root",
         "turn_id": "",
         "window_id": CONSERVATIVE_WINDOW_ID,
@@ -1550,7 +1548,7 @@ fn conservative_turn_metadata(model: &str, reasoning_effort: Option<&str>) -> St
         "sandbox": "seccomp",
         "sandbox_mode": "read-only",
         "auto_review_enabled": false,
-        // Stand-in for every model. The 0.175.0 bundled catalog sets this true
+        // Stand-in for every model. The 0.177.1 bundled catalog sets this true
         // on gpt-6.2 and gpt-6.1 slugs and false on gpt-6-luna and older.
         // Omni does not vary it per model.
         "node_repl_auto_review_required": true,
@@ -2802,9 +2800,9 @@ model = "gpt-native"
         // tests that mutate env.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempCodexHome::new("", None);
-        assert_eq!(CodexProvider::pinned_version(), "0.175.0");
+        assert_eq!(CodexProvider::pinned_version(), "0.177.1");
         let provider = CodexProvider::new().unwrap();
-        assert_eq!(provider.version, "0.175.0");
+        assert_eq!(provider.version, "0.177.1");
         let ids: Vec<_> = provider.active_catalog().iter().map(|m| m.id).collect();
         assert_eq!(
             ids,
@@ -3046,7 +3044,7 @@ model = "gpt-5.5"
     #[test]
     fn rest_path_sends_no_cli_parity_headers() {
         // WHY: the custom gateway and API-key REST path is not CLI parity. It
-        // sends configured headers and auth only. The Codex 0.175.0 CLI
+        // sends configured headers and auth only. The Codex 0.177.1 CLI
         // headers (responses-lite, routing hint, turn metadata) belong to the
         // ChatGPT path and must not leak onto REST requests to any gateway.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -3699,14 +3697,14 @@ requires_openai_auth = false
         );
         assert_eq!(
             headers.get("user-agent").unwrap().to_str().unwrap(),
-            "codex_exec/0.175.0 (Ubuntu 26.4.0; x86_64) unknown (codex_exec; 0.175.0)"
+            "codex_exec/0.177.1 (Ubuntu 26.4.0; x86_64) unknown (codex_exec; 0.177.1)"
         );
         assert_eq!(headers.get("originator").unwrap(), "codex_exec");
         assert_eq!(
             headers.get("openai-beta").unwrap(),
             CONSERVATIVE_OPENAI_BETA
         );
-        assert_eq!(headers.get("version").unwrap(), "0.175.0");
+        assert_eq!(headers.get("version").unwrap(), "0.177.1");
         assert_eq!(
             headers.get("x-codex-beta-features").unwrap(),
             CONSERVATIVE_BETA_FEATURES
@@ -3916,7 +3914,7 @@ model = "gpt-5.5"
             .and(header("authorization", "Bearer eyJ-test-oauth"))
             .and(header("chatgpt-account-id", "acct-test"))
             .and(header("originator", "codex_exec"))
-            .and(header("version", "0.175.0"))
+            .and(header("version", "0.177.1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "models": [{"slug": "gpt-5.5", "prefer_websockets": true}]
             })))

@@ -148,13 +148,14 @@ as `tools.capture` (for example `uv run --with mitmproxy python -m tools.capture
 
 ## Current Capture
 
-The 2026-12-09 clean-HOME capture used Claude Code 2.1.341. All nine
+The 2026-12-11 clean-HOME capture used Claude Code 2.1.346. All nine
 requests (default, Mythos 5.2, Mythos 5.1, `fable`, Fable 5.1, Fable 5,
 Opus, Sonnet, and Haiku) returned HTTP 200, completed with `message_stop`
 and `end_turn`, and replied `OK`.
 
 The no-model request still selects Opus. The `fable` alias resolves to
-Fable 5.2. Omni's `mythos` alias selects Mythos 5.2. Both 5.2 models have
+Fable 5.2. Claude Code requires the explicit Mythos ID in this capture;
+Omni's `mythos` alias still selects Mythos 5.2. Both 5.2 models have
 captured defaults of 128000 output tokens and medium effort, with the same
 beta list as Opus. Mythos 5.1 and explicit Fable 5 omit
 `per-turn-control-2026-07-01`; Fable 5.1 retains it. The older Fable/Mythos
@@ -165,7 +166,7 @@ pass-through target. Haiku still uses the same beta members as Opus, with
 The SDK (`0.128.0`), runtime (`v26.12.1`), Anthropic version, beta lists,
 system identity (62-character preamble), and model defaults stay the same.
 The no-cch billing shape stays the same. The billing suffix for prompt
-`Say OK` is `c64`. Exact captured header bytes are recorded in
+`Say OK` is `55a`. Exact captured header bytes are recorded in
 `tools/providers/claude/fingerprint/BASELINE_HEADERS.md` and the fingerprint
 golden tests. Catalog and defaults are defined in
 `crates/provider-claude/src/models.rs` and

@@ -174,7 +174,7 @@ source is `codex debug models --bundled` (`visibility=list` slugs). A custom
 Responses `base_url` is not a reason to skip. If that command fails or lists
 no models, stop. Do not keep the previous pin's catalog.
 
-The 2026-12-09 clean-HOME general capture used Codex CLI 0.175.0.
+The 2026-12-11 clean-HOME general capture used Codex CLI 0.177.1.
 `POST /responses` on the configured custom endpoint returned HTTP 200 and
 the CLI exited 0. The saved extract was capped before the terminal SSE
 event. The fresh bundled catalog still has eleven `visibility=list` slugs,
@@ -190,7 +190,7 @@ Hidden Daybreak and auto-review slugs stay excluded.
 
 The REST capture reconfirmed the UA's Ubuntu 26.4.0 shape,
 `originator: codex_exec`, and `x-codex-beta-features: remote_compaction_v2`.
-The UA version is `0.175.0`. The CLI also sent
+The UA version is `0.177.1`. The CLI also sent
 `x-codex-exclude-stream-fields` and `x-codex-exclude`. Omni does not send
 those CLI stream-shaping headers. Its `version`, `openai-beta`, and
 `x-codex-routing-hint` headers were absent. Those absences on a custom REST
@@ -212,11 +212,9 @@ slugs. Omni keeps one stand-in value, `true`, and does not vary it per model.
 The other synthetic flags still match. The prior local probe used
 `sandbox_mode: "read-only"`; the configured live REST capture used
 `"workspace-write"`. Omni keeps its read-only stand-in. The captured body
-added `client_metadata`, `parallel_tool_calls`, `text`, and `tool_choice`.
-Request bodies keep the existing shape-only contract and omit CLI session
-data and preferences. The captured CLI sent the Responses-lite header and
-configured reasoning/text preferences; Omni still does not inject these CLI
-defaults.
+included `parallel_tool_calls`, `text`, and `tool_choice`. The CLI also sent
+the Responses-lite header and configured reasoning/text preferences. Omni
+keeps its existing shape-only contract and omits CLI session data and defaults.
 
 **Verification limit:** `auth.json` selects ChatGPT sign-in, and the config
 selects a custom Responses provider. This capture followed that provider, so
