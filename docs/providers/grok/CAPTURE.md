@@ -290,6 +290,30 @@ fixed headers, and default inference model. The main Responses POST returned
 HTTP 200 and the CLI exited 0. The extract ended before the terminal SSE
 event. Grok keeps its 1.0.106 pin.
 
+### 2026-12-17 rebaseline
+
+The clean-HOME general capture used grok-shell 1.0.112 (`87734434fd21`,
+stable). Official `GET /v1/models` on `cli-chat-proxy.grok.com` returned
+HTTP 200 with four ids, in order: `grok-4.7`, `grok-4.7-build-fast`,
+`grok-4.6`, and `grok-4.5`. The no-`--model` request selected `grok-4.7`.
+The extract cap cut off part of the effort rows; the existing effort
+mappings stay.
+
+The main Responses POST returned HTTP 200 and the CLI exited 0. The extract
+ended before the terminal SSE event. Tokenize calls to `api.x.ai` returned
+HTTP 200. This is CLI evidence, not an Omni live smoke result.
+
+UA is `grok-shell/1.0.112 (linux; x86_64)` and client-version is `1.0.112`.
+The fixed token-auth value, authenticate-response, client identifier,
+headless mode, model override, and SSE accept headers are unchanged. The
+OIDC user-id header was present. Existing omissions of CLI session, trace,
+compaction, and loop-guard headers remain unchanged. The main body keeps
+`include`, `input`, `model`, `prompt_cache_key`, `reasoning`, `store`,
+`stream`, and `tools`.
+
+Raw flows, extracts, CLI output, and staged credentials stayed on tmpfs
+and were removed after inspection. No refresh capture was run.
+
 ### Custom endpoint override
 
 `OMNI_GROK_BASE_URL` (and legacy `GROK_MODELS_BASE_URL`) switches to an

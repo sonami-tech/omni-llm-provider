@@ -174,27 +174,26 @@ source is `codex debug models --bundled` (`visibility=list` slugs). A custom
 Responses `base_url` is not a reason to skip. If that command fails or lists
 no models, stop. Do not keep the previous pin's catalog.
 
-The 2026-12-11 clean-HOME general capture used Codex CLI 0.177.1.
+The 2026-12-17 clean-HOME general capture used Codex CLI 0.178.0.
 `POST /responses` on the configured custom endpoint returned HTTP 200 and
 the CLI exited 0. The saved extract was capped before the terminal SSE
-event. The fresh bundled catalog still has eleven `visibility=list` slugs,
-sorted by priority for Omni's catalog and default. Priority 1 is
-`gpt-6.2-sol`. Membership and priority order are unchanged. The bundled
-dump's array order is not priority order. The active version, catalog ids,
-and aliases remain defined by `CODEX_VERSION` and `CODEX_CATALOG` in
+event. The fresh bundled catalog has twelve `visibility=list` slugs,
+sorted by priority for Omni's catalog. The bundled listing now includes
+`gpt-6.3-astra` at priority 1. The other eleven slugs keep their prior
+order. A local CLI run with an empty config selected `gpt-6.3-astra`.
+By operator choice, Omni's empty-home default and the `gpt` alias stay on
+`gpt-6.2-sol`. The bundled dump's array order is not priority order. The
+active version, catalog ids, default, and aliases are defined by
+`CODEX_VERSION`, `DEFAULT_CODEX_MODEL`, and `CODEX_CATALOG` in
 `crates/provider-codex/src/lib.rs`. Family aliases name the newest slug in
-each family: `sol` and the empty-home `gpt` alias select `gpt-6.2-sol`,
-`astra` selects `gpt-6.2-astra`, and `terra` still selects `gpt-6.1-terra`.
-The `gpt` alias follows the configured model when the config names one.
-Hidden Daybreak and auto-review slugs stay excluded.
-
-Omni also lists `gpt-6.3-astra` by exact ID. A direct request completed on
-the configured custom Responses gateway. Built-in ChatGPT support remains
-unverified, so the bundled aliases and default stay unchanged.
+each family: `astra` selects `gpt-6.3-astra`, `sol` selects `gpt-6.2-sol`,
+and `terra` still selects `gpt-6.1-terra`. The `gpt` alias follows the
+configured model when the config names one. Hidden Daybreak and auto-review
+slugs stay excluded.
 
 The REST capture reconfirmed the UA's Ubuntu 26.4.0 shape,
 `originator: codex_exec`, and `x-codex-beta-features: remote_compaction_v2`.
-The UA version is `0.177.1`. The CLI also sent
+The UA version is `0.178.0`. The CLI also sent
 `x-codex-exclude-stream-fields` and `x-codex-exclude`. Omni does not send
 those CLI stream-shaping headers. Its `version`, `openai-beta`, and
 `x-codex-routing-hint` headers were absent. Those absences on a custom REST
@@ -209,9 +208,9 @@ has 22 actual-turn keys, including `root_turn_id`, `turn_trigger`, and
 No new WebSocket probe was run.
 
 The fresh live REST capture reported `sandbox: "seccomp"`. The configured
-model was `gpt-6-luna`, and that request sent
-`node_repl_auto_review_required: false`, matching that slug's bundled flag.
-The bundled catalog sets the same flag true on the `gpt-6.2` and `gpt-6.1`
+model was `gpt-6.2-sol`, and that request sent
+`node_repl_auto_review_required: true`, matching that slug's bundled flag.
+The bundled catalog sets the same flag false on `gpt-6-luna` and older
 slugs. Omni keeps one stand-in value, `true`, and does not vary it per model.
 The other synthetic flags still match. The prior local probe used
 `sandbox_mode: "read-only"`; the configured live REST capture used
@@ -237,8 +236,9 @@ visible. `use_responses_lite` is false only for `gpt-5.5`.
 **Separate behavior follow-up:** the fresh bundled catalog lists `xhigh` on
 every visibility=list slug. It lists `max` on every listed slug except
 `gpt-5.5`, and `ultra` on every listed slug except `gpt-6-luna`,
-`gpt-5.6-luna`, and `gpt-5.5`. Omni already forwards `xhigh`, maps `max` to
-`high`, and rejects `ultra`. This rebaseline does not change that mapping.
+`gpt-5.6-luna`, and `gpt-5.5`. `gpt-6.3-astra` also lists `persistent`.
+Omni already forwards `xhigh`, maps `max` to `high`, and rejects `ultra`
+and `persistent`. This rebaseline does not change that mapping.
 
 ```sh
 python3 -m tools.capture catalog --provider codex

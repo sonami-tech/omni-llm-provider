@@ -17,8 +17,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-PINNED_VERSION = "2.1.346"
-PINNED_PROFILE = "cc-2.1.346-sdk-cli"
+PINNED_VERSION = "2.1.352"
+PINNED_PROFILE = "cc-2.1.352-sdk-cli"
 CCH_RE = re.compile(r"cc_entrypoint=sdk-cli; cch=")
 # Live pin emits the billing header with NO trailing cch field; it ends at the
 # entrypoint terminator. This regex matches that no-cch shape.

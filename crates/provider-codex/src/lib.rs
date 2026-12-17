@@ -63,19 +63,20 @@ const CONSERVATIVE_WINDOW_ID: &str = "00000000-0000-4000-8000-000000000000:0";
 const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 const DEFAULT_AUTH_COMMAND_TIMEOUT_MS: u64 = 5_000;
 
-// Baseline: `codex debug models --bundled` on CLI 0.177.1 (2026-12-11).
-// Bundled visibility=list slugs are in priority order. Priority 1 is the
-// default. Family aliases follow the bundled catalog. A rebaseline requires
-// a fresh bundled listing even with a custom Responses endpoint.
+// Baseline: `codex debug models --bundled` on CLI 0.178.0 (2026-12-17).
+// Bundled visibility=list slugs are in priority order. Family aliases name the
+// newest model in each family. Operator choice: the default and `gpt` stay on
+// `gpt-6.2-sol` even though the bundled priority 1 is `gpt-6.3-astra`. A
+// rebaseline requires a fresh bundled listing even with a custom Responses
+// endpoint.
 /// Pinned Codex CLI version (UA + header fingerprint). Single live pin.
-pub const CODEX_VERSION: &str = "0.177.1";
+pub const CODEX_VERSION: &str = "0.178.0";
 
 /// Model catalog for the active pin.
 const CODEX_CATALOG: &[CatalogModel] = &[
+    CatalogModel::new("gpt-6.3-astra", &["astra"]),
     CatalogModel::new("gpt-6.2-sol", &["gpt", "sol"]),
-    CatalogModel::new("gpt-6.2-astra", &["astra"]),
-    // Verified on custom Responses REST only. Keep the bundled family alias.
-    CatalogModel::new("gpt-6.3-astra", &[]),
+    CatalogModel::new("gpt-6.2-astra", &[]),
     CatalogModel::new("gpt-6.1-terra", &["terra"]),
     CatalogModel::new("gpt-6.1-sol", &[]),
     CatalogModel::new("gpt-6-astra", &[]),
@@ -1524,7 +1525,7 @@ fn conservative_codex_headers(
     Ok(headers)
 }
 
-/// `x-codex-turn-metadata` for the WebSocket upgrade. The 0.177.1 REST capture
+/// `x-codex-turn-metadata` for the WebSocket upgrade. The 0.178.0 REST capture
 /// kept this key set. The last WebSocket upgrade probe is still the 0.166.0
 /// local probe (outside a git repo: no `workspaces`).
 /// Values are fixed synthetic stand-ins, never real workspace or account data.
@@ -1536,7 +1537,7 @@ fn conservative_turn_metadata(model: &str, reasoning_effort: Option<&str>) -> St
         "session_id": CONSERVATIVE_CLIENT_REQUEST_ID,
         "thread_id": CONSERVATIVE_CLIENT_REQUEST_ID,
         // Codex's root agent path (a CLI constant, not a directory), as sent
-        // in the 0.177.1 capture.
+        // in the 0.178.0 capture.
         "agent_name": "/root",
         "turn_id": "",
         "window_id": CONSERVATIVE_WINDOW_ID,
@@ -1548,8 +1549,9 @@ fn conservative_turn_metadata(model: &str, reasoning_effort: Option<&str>) -> St
         "sandbox": "seccomp",
         "sandbox_mode": "read-only",
         "auto_review_enabled": false,
-        // Stand-in for every model. The 0.177.1 bundled catalog sets this true
-        // on gpt-6.2 and gpt-6.1 slugs and false on gpt-6-luna and older.
+        // Stand-in for every model. The 0.178.0 bundled catalog sets this true
+        // on gpt-6.3, gpt-6.2, gpt-6.1, gpt-6-astra, and gpt-6-sol slugs and
+        // false on gpt-6-luna and older.
         // Omni does not vary it per model.
         "node_repl_auto_review_required": true,
         "node_repl_disabled": false,
@@ -2755,7 +2757,7 @@ model = "gpt-native"
     #[test]
     fn active_catalog_advertises_verified_models_alongside_configured() {
         // Model discovery includes the configured model and the verified
-        // catalog, including the gateway-verified Astra 6.3 exact ID.
+        // bundled catalog.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempCodexHome::new(r#"model = "gpt-configured""#, None);
         // Clear any OMNI override from a prior test in the shared process.
@@ -2766,11 +2768,7 @@ model = "gpt-native"
         let provider = CodexProvider::new().unwrap();
         let ids: Vec<String> = provider.models_list().into_iter().map(|m| m.id).collect();
         assert_eq!(ids.first().map(String::as_str), Some("gpt-configured"));
-        assert_eq!(
-            ids.len(),
-            13,
-            "configured model plus twelve catalog entries"
-        );
+        assert_eq!(ids.len(), 13, "configured model plus twelve visible slugs");
         assert!(ids.iter().any(|id| id == "gpt-6.3-astra"), "ids: {ids:?}");
         assert!(ids.iter().any(|id| id == "gpt-6.2-sol"), "ids: {ids:?}");
         assert!(ids.iter().any(|id| id == "gpt-6.2-astra"), "ids: {ids:?}");
@@ -2804,16 +2802,16 @@ model = "gpt-native"
         // tests that mutate env.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempCodexHome::new("", None);
-        assert_eq!(CodexProvider::pinned_version(), "0.177.1");
+        assert_eq!(CodexProvider::pinned_version(), "0.178.0");
         let provider = CodexProvider::new().unwrap();
-        assert_eq!(provider.version, "0.177.1");
+        assert_eq!(provider.version, "0.178.0");
         let ids: Vec<_> = provider.active_catalog().iter().map(|m| m.id).collect();
         assert_eq!(
             ids,
             [
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
-                "gpt-6.3-astra",
                 "gpt-6.1-terra",
                 "gpt-6.1-sol",
                 "gpt-6-astra",
@@ -2828,8 +2826,10 @@ model = "gpt-native"
     }
 
     #[test]
-    fn family_aliases_follow_the_bundled_catalog() {
-        // Keep gateway-only model additions from changing bundled defaults or aliases.
+    fn family_aliases_point_at_newest_model_in_family() {
+        // WHY (operator decisions): each family shorthand names the newest model
+        // in that family (#56). The default and `gpt` stay on Sol even when the
+        // bundled priority-1 slug is another family.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let _home = TempCodexHome::new("", None);
         let provider = CodexProvider::new().unwrap();
@@ -2838,7 +2838,7 @@ model = "gpt-native"
         for (alias, target) in [
             ("gpt", "gpt-6.2-sol"),
             ("sol", "gpt-6.2-sol"),
-            ("astra", "gpt-6.2-astra"),
+            ("astra", "gpt-6.3-astra"),
             ("luna", "gpt-6-luna"),
             ("mini", "gpt-6-luna"),
             ("gpt-mini", "gpt-6-luna"),
@@ -3047,7 +3047,7 @@ model = "gpt-5.5"
     #[test]
     fn rest_path_sends_no_cli_parity_headers() {
         // WHY: the custom gateway and API-key REST path is not CLI parity. It
-        // sends configured headers and auth only. The Codex 0.177.1 CLI
+        // sends configured headers and auth only. The Codex 0.178.0 CLI
         // headers (responses-lite, routing hint, turn metadata) belong to the
         // ChatGPT path and must not leak onto REST requests to any gateway.
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -3700,14 +3700,14 @@ requires_openai_auth = false
         );
         assert_eq!(
             headers.get("user-agent").unwrap().to_str().unwrap(),
-            "codex_exec/0.177.1 (Ubuntu 26.4.0; x86_64) unknown (codex_exec; 0.177.1)"
+            "codex_exec/0.178.0 (Ubuntu 26.4.0; x86_64) unknown (codex_exec; 0.178.0)"
         );
         assert_eq!(headers.get("originator").unwrap(), "codex_exec");
         assert_eq!(
             headers.get("openai-beta").unwrap(),
             CONSERVATIVE_OPENAI_BETA
         );
-        assert_eq!(headers.get("version").unwrap(), "0.177.1");
+        assert_eq!(headers.get("version").unwrap(), "0.178.0");
         assert_eq!(
             headers.get("x-codex-beta-features").unwrap(),
             CONSERVATIVE_BETA_FEATURES
@@ -3917,7 +3917,7 @@ model = "gpt-5.5"
             .and(header("authorization", "Bearer eyJ-test-oauth"))
             .and(header("chatgpt-account-id", "acct-test"))
             .and(header("originator", "codex_exec"))
-            .and(header("version", "0.177.1"))
+            .and(header("version", "0.178.0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "models": [{"slug": "gpt-5.5", "prefer_websockets": true}]
             })))
