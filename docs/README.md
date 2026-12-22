@@ -147,8 +147,8 @@ locally detected providers. Detection checks Claude credentials,
 
 Current shorthand aliases are resolved from provider-owned catalogs at startup:
 
-- `sonnet` -> `claude-sonnet-5-5`
-- `opus` -> `claude-opus-5-5`
+- `sonnet` -> `claude-sonnet-5-6`
+- `opus` -> `claude-opus-5-6`
 - `haiku` -> `claude-haiku-5-5`
 - `fable` -> `claude-fable-5-2`
 - `mythos` -> `claude-mythos-5-2`

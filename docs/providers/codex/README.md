@@ -174,13 +174,13 @@ source is `codex debug models --bundled` (`visibility=list` slugs). A custom
 Responses `base_url` is not a reason to skip. If that command fails or lists
 no models, stop. Do not keep the previous pin's catalog.
 
-The 2026-12-17 clean-HOME general capture used Codex CLI 0.178.0.
+The 2026-12-21 clean-HOME general capture used Codex CLI 0.179.0.
 `POST /responses` on the configured custom endpoint returned HTTP 200 and
 the CLI exited 0. The saved extract was capped before the terminal SSE
 event. The fresh bundled catalog has twelve `visibility=list` slugs,
-sorted by priority for Omni's catalog. The bundled listing now includes
-`gpt-6.3-astra` at priority 1. The other eleven slugs keep their prior
-order. A local CLI run with an empty config selected `gpt-6.3-astra`.
+sorted by priority for Omni's catalog. Membership and priority order are
+unchanged, with `gpt-6.3-astra` at priority 1. A local CLI 0.178.0 run with an
+empty config selected `gpt-6.3-astra`; this was not repeated on 0.179.0.
 By operator choice, Omni's empty-home default and the `gpt` alias stay on
 `gpt-6.2-sol`. The bundled dump's array order is not priority order. The
 active version, catalog ids, default, and aliases are defined by
@@ -193,7 +193,7 @@ slugs stay excluded.
 
 The REST capture reconfirmed the UA's Ubuntu 26.4.0 shape,
 `originator: codex_exec`, and `x-codex-beta-features: remote_compaction_v2`.
-The UA version is `0.178.0`. The CLI also sent
+The UA version is `0.179.0`. The CLI also sent
 `x-codex-exclude-stream-fields` and `x-codex-exclude`. Omni does not send
 those CLI stream-shaping headers. Its `version`, `openai-beta`, and
 `x-codex-routing-hint` headers were absent. Those absences on a custom REST

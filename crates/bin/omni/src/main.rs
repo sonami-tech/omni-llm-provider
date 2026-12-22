@@ -3405,7 +3405,7 @@ mod tests {
         assert_eq!((k.as_str(), m.as_str()), ("claude", "claude-fable-5-2"));
 
         let (k, m) = resolve_provider_and_model("sonnet", &catalogs).unwrap();
-        assert_eq!((k.as_str(), m.as_str()), ("claude", "claude-sonnet-5-5"));
+        assert_eq!((k.as_str(), m.as_str()), ("claude", "claude-sonnet-5-6"));
 
         let (k, m) = resolve_provider_and_model("claude-haiku-4-5", &catalogs).unwrap();
         assert_eq!((k.as_str(), m.as_str()), ("claude", "claude-haiku-4-5"));
@@ -3475,8 +3475,8 @@ mod tests {
         let text = format_aliases_for_log(&providers).expect("aliases format");
         for expected in [
             "mythos=claude-mythos-5-2",
-            "sonnet=claude-sonnet-5-5",
-            "opus=claude-opus-5-5",
+            "sonnet=claude-sonnet-5-6",
+            "opus=claude-opus-5-6",
             "fable=claude-fable-5-2",
             "haiku=claude-haiku-5-5",
             "grok=grok-4.7",
@@ -7286,7 +7286,12 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
                 "listed Grok model missing: {ids:?}"
             );
         }
-        for added in ["claude-mythos-5-2", "claude-fable-5-2"] {
+        for added in [
+            "claude-mythos-5-2",
+            "claude-fable-5-2",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+        ] {
             assert!(
                 ids.iter().any(|id| id == added),
                 "new Claude model missing: {ids:?}"
@@ -7691,14 +7696,14 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
                 format!("Bearer {}", TempClaudeCreds::dummy_token()).as_str(),
             ))
             .and(body_partial_json(serde_json::json!({
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "stream": false
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "msg_native",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "content": [{"type":"text","text":"hello"}],
                 "stop_reason": "end_turn",
                 "stop_sequence": null,
@@ -7730,7 +7735,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
         assert_eq!(v["id"], "msg_native");
         assert_eq!(v["future_field"]["kept"], true);
         let snap = state.stats.as_ref().unwrap().snapshot();
-        let model = &snap.models["claude:claude-sonnet-5-5"];
+        let model = &snap.models["claude:claude-sonnet-5-6"];
         assert_eq!(model.requests, 1);
         assert_eq!(model.input_tokens, 11);
         assert_eq!(model.output_tokens, 3);
@@ -7753,7 +7758,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
                 format!("Bearer {}", TempClaudeCreds::dummy_token()).as_str(),
             ))
             .and(body_partial_json(serde_json::json!({
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "messages": [{"role":"user","content":"hi"}]
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -7786,7 +7791,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
 
         let sse_body = concat!(
             "event: message_start\n",
-            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0,\"cache_read_input_tokens\":1}}}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"model\":\"claude-sonnet-5-6\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0,\"cache_read_input_tokens\":1}}}\n\n",
             "event: content_block_delta\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
             "event: message_delta\n",
@@ -7826,7 +7831,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             "Anthropic SSE must not use OpenAI sentinels: {text}"
         );
         let snap = state.stats.as_ref().unwrap().snapshot();
-        let model = &snap.models["claude:claude-sonnet-5-5"];
+        let model = &snap.models["claude:claude-sonnet-5-6"];
         assert_eq!(model.requests, 1);
         assert_eq!(model.input_tokens, 5);
         assert_eq!(model.output_tokens, 2);

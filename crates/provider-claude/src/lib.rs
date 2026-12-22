@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(provider_id(), "claude");
         let p = ClaudeProvider::new().expect("default profile constructs");
         assert_eq!(p.id(), "claude");
-        assert_eq!(p.profile().name, "cc-2.1.352-sdk-cli");
+        assert_eq!(p.profile().name, "cc-2.1.354-sdk-cli");
     }
 
     #[test]
@@ -765,7 +765,7 @@ mod tests {
     fn resolve_via_profile_still_claude_specific() {
         let p = ClaudeProvider::new().unwrap();
         let m = p.profile().resolve_model("sonnet").unwrap();
-        assert_eq!(m.canonical, "claude-sonnet-5-5");
+        assert_eq!(m.canonical, "claude-sonnet-5-6");
     }
 
     #[test]
@@ -1090,7 +1090,7 @@ mod tests {
         //     cleared the floor (#2) and that the marker is live. Padding is
         //     deterministic (fixed string), so no clock/nonce leaks into the prefix.
         //   - Model: catalog alias `haiku` (not a dated id), the cheapest catalog
-        //     model. On the 2.1.352 pin it sends output_config.effort="medium"
+        //     model. On the 2.1.354 pin it sends output_config.effort="medium"
         //     like Opus and Sonnet (Fable sends "high"); the capture shows Haiku
         //     5.5 accepts it.
         //
@@ -1248,8 +1248,8 @@ mod tests {
         // WHY: single-pin world (issue #12) — test helpers must still construct
         // a provider on the shipped fingerprint, not a deleted historical profile.
         let p = ClaudeProvider::new_for_test(crate::fingerprint::default_profile());
-        assert_eq!(p.profile().name, "cc-2.1.352-sdk-cli");
-        assert_eq!(p.profile().claude_cli_version, "2.1.352");
+        assert_eq!(p.profile().name, "cc-2.1.354-sdk-cli");
+        assert_eq!(p.profile().claude_cli_version, "2.1.354");
     }
 
     #[test]
@@ -1303,14 +1303,14 @@ mod tests {
         // alias -> resolves
         assert_eq!(
             prof.resolve_model("sonnet").unwrap().canonical,
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-6"
         );
         // substring -> NO LONGER resolves (matcher deleted): passes through raw
         assert!(prof.resolve_model("foo-sonnet-bar").is_none());
         // cli alias -> resolves
         assert_eq!(
             prof.resolve_model("opus").unwrap().canonical,
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
         // unknown -> NO LONGER defaults: passes through raw
         assert!(prof.resolve_model("weird").is_none());

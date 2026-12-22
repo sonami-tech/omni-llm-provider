@@ -15,10 +15,9 @@ pub struct ModelDef {
     pub max_tokens: u64,
 }
 
-/// Active Claude Code model catalog (pin 2.1.352).
-/// Canonical ids and short aliases come from the current capture.
-/// Explicit
-/// `claude-fable-5` stays pass-through plus a wire/beta override, not a second
+/// Active Claude Code model catalog (pin 2.1.354).
+/// Canonical ids and short aliases come from the current capture. Older ids the
+/// pin still accepts stay listed by exact id only. Explicit `claude-fable-5` stays pass-through plus a wire/beta override, not a second
 /// advertised row.
 pub static MODEL_CATALOG: &[ModelDef] = &[
     ModelDef {
@@ -50,16 +49,30 @@ pub static MODEL_CATALOG: &[ModelDef] = &[
         max_tokens: 64_000,
     },
     ModelDef {
-        canonical: "claude-opus-5-5",
+        canonical: "claude-opus-5-6",
         cli_name: "opus",
         aliases: &["opus"],
         context_window: 1_000_000,
         max_tokens: 128_000,
     },
     ModelDef {
-        canonical: "claude-sonnet-5-5",
+        canonical: "claude-sonnet-5-6",
         cli_name: "sonnet",
         aliases: &["sonnet"],
+        context_window: 1_000_000,
+        max_tokens: 128_000,
+    },
+    ModelDef {
+        canonical: "claude-opus-5-5",
+        cli_name: "claude-opus-5-5",
+        aliases: &[],
+        context_window: 1_000_000,
+        max_tokens: 128_000,
+    },
+    ModelDef {
+        canonical: "claude-sonnet-5-5",
+        cli_name: "claude-sonnet-5-5",
+        aliases: &[],
         context_window: 1_000_000,
         max_tokens: 128_000,
     },
@@ -210,11 +223,11 @@ mod tests {
         );
         assert_eq!(
             profile().resolve_model("opus").unwrap().canonical,
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
         assert_eq!(
             profile().resolve_model("sonnet").unwrap().canonical,
-            "claude-sonnet-5-5"
+            "claude-sonnet-5-6"
         );
         assert_eq!(
             profile().resolve_model("haiku").unwrap().canonical,
@@ -285,14 +298,16 @@ mod tests {
     #[test]
     fn models_list_returns_default_catalog() {
         let list = profile().models_list();
-        assert_eq!(list.len(), 7);
+        assert_eq!(list.len(), 9);
         assert_eq!(list[0].id, "claude-mythos-5-2");
         assert_eq!(list[1].id, "claude-fable-5-2");
         assert_eq!(list[2].id, "claude-mythos-5-1");
         assert_eq!(list[3].id, "claude-fable-5-1");
-        assert_eq!(list[4].id, "claude-opus-5-5");
-        assert_eq!(list[5].id, "claude-sonnet-5-5");
-        assert_eq!(list[6].id, "claude-haiku-5-5");
+        assert_eq!(list[4].id, "claude-opus-5-6");
+        assert_eq!(list[5].id, "claude-sonnet-5-6");
+        assert_eq!(list[6].id, "claude-opus-5-5");
+        assert_eq!(list[7].id, "claude-sonnet-5-5");
+        assert_eq!(list[8].id, "claude-haiku-5-5");
         for model in &list {
             assert_eq!(model.context_window, 1_000_000);
             let expected_output = if model.id.ends_with("5-1") {
@@ -312,12 +327,12 @@ mod tests {
     #[test]
     fn resolve_canonical_exact() {
         assert_eq!(
-            profile().resolve_model("claude-opus-5-5").unwrap().cli_name,
+            profile().resolve_model("claude-opus-5-6").unwrap().cli_name,
             "opus"
         );
         assert_eq!(
             profile()
-                .resolve_model("claude-sonnet-5-5")
+                .resolve_model("claude-sonnet-5-6")
                 .unwrap()
                 .cli_name,
             "sonnet"

@@ -1042,7 +1042,7 @@ mod tests {
             // exact canonical -> canonical
             ("claude-opus-5-5", "claude-opus-5-5"),
             // short alias -> canonical
-            ("sonnet", "claude-sonnet-5-5"),
+            ("sonnet", "claude-sonnet-5-6"),
             // id that left the catalog: forwards raw, not remapped
             ("claude-sonnet-5", "claude-sonnet-5"),
             // family long-form: NOT a catalog alias -> forwards raw
