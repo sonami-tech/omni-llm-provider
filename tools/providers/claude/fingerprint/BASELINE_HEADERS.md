@@ -1,6 +1,6 @@
 # Claude CLI Baseline Wire Fingerprint
 
-Active baseline: Claude Code 2.1.354, captured 2026-12-21 (single pin; issue #12).
+Active baseline: Claude Code 2.1.358, captured 2026-12-26 (single pin; issue #12).
 
 Raw mitmproxy `.flow` files are not committed because they contain live bearer
 tokens and account identifiers. Keep raw captures on tmpfs and inspect them with
@@ -10,7 +10,7 @@ tokens and account identifiers. Keep raw captures on tmpfs and inspect them with
 
 | Profile | Claude Code | SDK package | Runtime | Entrypoint | Source |
 |---|---|---|---|---|---|
-| `cc-2.1.354-sdk-cli` | `2.1.354` | `0.128.0` | `v26.12.1` | `sdk-cli` | live shared-capture mitmproxy, Mythos/Opus/Sonnet/Haiku/Fable/default, 2026-12-21 |
+| `cc-2.1.358-sdk-cli` | `2.1.358` | `0.128.0` | `v26.12.1` | `sdk-cli` | live shared-capture mitmproxy, Mythos/Opus/Sonnet/Haiku/Fable/default, 2026-12-26 |
 
 Only one pin is compiled. Rebaseline overwrites this row; do not append a
 historical ladder. Older Omni releases retain older wire.
@@ -44,7 +44,7 @@ Header names and dynamic values are pinned in
 - `anthropic-version: 2023-06-01`
 - `x-app: cli`
 
-## 2.1.354 Model Surface (active)
+## 2.1.358 Model Surface (active)
 
 | Input | Wire model | Beta list | max_tokens | temperature | output_config.effort |
 |---|---|---|---:|---:|---|
@@ -60,14 +60,14 @@ Header names and dynamic values are pinned in
 | `claude-mythos-5-1` | `claude-mythos-5-1` | mythos (omits per-turn-control) | 64000 | omitted | `high` |
 | `claude-fable-5` | `claude-fable-5` | mythos (omits per-turn-control) | 64000 | omitted | `high` |
 
-All thirteen captured requests returned HTTP 200 and ended with
+All eleven captured requests returned HTTP 200 and ended with
 `message_delta.stop_reason: end_turn` followed by `message_stop`. The no-model
 and `opus` captures select the same model. The `fable` alias selects Fable 5.2.
 Explicit Fable 5 remains unadvertised with its freshly captured overrides.
 Exact beta lists and defaults are in `crates/provider-claude/src/fingerprint.rs`;
 the catalog is in `crates/provider-claude/src/models.rs`.
 
-Billing (no cch): `cc_version=2.1.354.c79; cc_entrypoint=sdk-cli;` for
+Billing (no cch): `cc_version=2.1.358.a3e; cc_entrypoint=sdk-cli;` for
 prompt `Say OK`. Stainless package is `0.128.0`, runtime `v26.12.1`, and
 `x-client-request-id` is absent. The system identity remains
 `You are a Claude agent, built on Anthropic's Claude Agent SDK.`

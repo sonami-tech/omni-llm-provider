@@ -15,7 +15,7 @@ pub struct ModelDef {
     pub max_tokens: u64,
 }
 
-/// Active Claude Code model catalog (pin 2.1.354).
+/// Active Claude Code model catalog (pin 2.1.358).
 /// Canonical ids and short aliases come from the current capture. Older ids the
 /// pin still accepts stay listed by exact id only. Explicit `claude-fable-5` stays pass-through plus a wire/beta override, not a second
 /// advertised row.

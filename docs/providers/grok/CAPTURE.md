@@ -330,6 +330,15 @@ UA is `grok-shell/1.0.116 (linux; x86_64)` and client-version is `1.0.116`.
 The fixed headers, the header omissions, and the main body keys are the same
 as in the 2026-12-17 rebaseline. No refresh capture was run.
 
+### 2026-12-26 recheck
+
+A fresh clean-HOME capture confirmed the same CLI version (1.0.116), catalog
+order, fixed headers, main body keys, and default inference model. The main
+Responses POST returned HTTP 200 and the CLI exited 0. The extract ended
+before the terminal SSE event. A secondary `grok-4.7` request without tools
+had no captured HTTP response; it is not counted as a successful inference.
+Grok keeps its 1.0.116 pin. No refresh capture was run.
+
 ### Custom endpoint override
 
 `OMNI_GROK_BASE_URL` (and legacy `GROK_MODELS_BASE_URL`) switches to an
