@@ -33,7 +33,7 @@ That path has offline tests only.
 
 Chat, Responses, and Anthropic routes share one request body limit,
 `MAX_REQUEST_BODY_BYTES` in `crates/bin/omni/src/main.rs`. On
-`/v1/messages` and `/v1/messages/count_tokens`, only a failure of that length
+`/v1/messages` and `/v1/messages/count_tokens`, a failure of that length
 limit is HTTP 413 with Anthropic error type `request_too_large`. Any other
 failure while reading those bodies stays HTTP 400 `invalid_request_error`.
 Chat and Responses keep the body-size status their extractors already return.

@@ -87,9 +87,9 @@ thinking is never emitted on Grok/Codex Anthropic SSE/JSON.
 ## Request body size
 
 `/v1/messages` and `/v1/messages/count_tokens` use the same
-`MAX_REQUEST_BODY_BYTES` limit as Chat and Responses. Only a length-limit
-failure on those two routes is HTTP 413 `request_too_large`. Any other
-body-read failure stays HTTP 400 `invalid_request_error`. This happens before
+`MAX_REQUEST_BODY_BYTES` limit as Chat and Responses. A length-limit failure
+on those two routes is HTTP 413 `request_too_large`. Any other body-read
+failure stays HTTP 400 `invalid_request_error`. This happens before
 the native or translated split. Chat and Responses keep the body-size status
 their extractors already return.
 
@@ -99,7 +99,8 @@ their extractors already return.
 |---|---|---|
 | Gateway key missing/invalid | 401 | authentication_error |
 | Client bad request / unsupported | 400 | invalid_request_error |
-| Upstream 4xx | 400 | invalid_request_error |
+| Upstream 413 | 413 | request_too_large |
+| Other upstream 4xx | 400 | invalid_request_error |
 | Upstream 429 | 429 | rate_limit_error |
 | Upstream auth / missing provider credentials | **502** | api_error (never 401) |
 | Upstream 5xx / transport / protocol | 502 | api_error |

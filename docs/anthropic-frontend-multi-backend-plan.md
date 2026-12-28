@@ -117,7 +117,8 @@ Gateway auth on `/v1/messages` unchanged. Upstream credentials per provider.
 |---|---|
 | Gateway key missing/invalid | **401** `authentication_error` |
 | Client bad request / unsupported / invalid model on Omni | **400** `invalid_request_error` |
-| Upstream **4xx** (bad params, unknown model, payload) | **400** `invalid_request_error` |
+| Upstream **413** (issue #71) | **413** `request_too_large` |
+| Other upstream **4xx** (bad params, unknown model) | **400** `invalid_request_error` |
 | Upstream **429** | **429** `rate_limit_error` |
 | Upstream auth / missing Omni-held provider credentials | **502** `api_error` (**never 401**) |
 | Upstream **5xx** / transport / protocol | **502** `api_error` |

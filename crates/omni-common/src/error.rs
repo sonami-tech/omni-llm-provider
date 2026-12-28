@@ -54,7 +54,7 @@ pub fn classify_upstream(status: Option<u16>, message: String) -> AppError {
         Some(401 | 403) => AppError::http(502, msg),
         Some(404) => AppError::NotFound(msg),
         Some(408) => AppError::http(504, msg), // upstream timeout
-        Some(s @ (409 | 422)) => AppError::http(s, msg), // mirror semantic 4xx
+        Some(s @ (409 | 413 | 422)) => AppError::http(s, msg), // mirror semantic 4xx
         Some(400) => AppError::BadRequest(msg),
         Some(s @ 502..=504) => AppError::http(s, msg), // mirror gateway 5xx
         // Collapse provider-origin 5xx to 502 so a client-visible 500 stays
@@ -70,7 +70,7 @@ pub fn classify_upstream(status: Option<u16>, message: String) -> AppError {
 fn error_type_for_status(status: StatusCode) -> &'static str {
     match status.as_u16() {
         429 => "rate_limit_error",
-        400 | 404 | 409 | 422 => "invalid_request_error",
+        400 | 404 | 409 | 413 | 422 => "invalid_request_error",
         401 | 403 => "authentication_error",
         _ => "server_error",
     }
@@ -116,6 +116,7 @@ mod tests {
             (Some(404), 404),
             (Some(408), 504), // upstream timeout
             (Some(409), 409),
+            (Some(413), 413), // the client must shrink the request, not resend it
             (Some(422), 422),
             (Some(429), 429), // must survive for client backoff
             (Some(500), 502), // provider 5xx collapses; client 500 reserved for omni
@@ -179,6 +180,7 @@ mod tests {
             (429, "rate_limit_error"),
             (404, "invalid_request_error"),
             (409, "invalid_request_error"),
+            (413, "invalid_request_error"),
             (502, "server_error"),
             (504, "server_error"),
         ];

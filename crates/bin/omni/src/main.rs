@@ -609,7 +609,7 @@ fn build_router(state: Arc<AppState>, auth_keys: Arc<HashSet<String>>) -> Router
         .with_state(state)
         // Raises the `Json` extractor limit (Chat and Responses). The
         // Anthropic routes read the raw body with the same constant.
-        // Only a length-limit failure on those routes is HTTP 413.
+        // Of the body-read failures on those routes, only length-limit is 413.
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         // Always layer; empty keys still run dual-credential / strict checks on
         // Anthropic paths, then allow-all when no membership set is configured.
@@ -2609,6 +2609,7 @@ fn map_anthropic_translated_provider_err(e: ProviderError) -> AppError {
             match status {
                 Some(429) => AppError::rate_limited(msg),
                 Some(401 | 403) => AppError::http(502, msg),
+                Some(413) => AppError::http(413, msg),
                 Some(s) if (400..500).contains(&s) => AppError::BadRequest(msg),
                 Some(s) if (500..600).contains(&s) => AppError::http(502, msg),
                 _ => AppError::http(502, msg),
@@ -2950,8 +2951,8 @@ fn request_id_header(request_id: &str) -> header::HeaderValue {
 /// Anthropic-native (`/v1/messages`) error envelope. `classify_upstream` routes
 /// 400 and 404 through the dedicated `AppError::BadRequest`/`NotFound` variants,
 /// so the statuses that actually reach here via `AppError::Http` are
-/// 409/422/413/429/502/503/504 (plus 408->504). 413 is the body-length limit.
-/// Everything else falls through to `api_error`.
+/// 409/422/413/429/502/503/504 (plus 408->504). 413 is Omni's own body-length
+/// limit or an upstream 413. Everything else falls through to `api_error`.
 fn anthropic_error_type_for_status(status: StatusCode) -> &'static str {
     match status.as_u16() {
         413 => "request_too_large",
@@ -7612,6 +7613,44 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
                 message.contains("failed to read body") && message.contains("read failed"),
                 "{path} other read failure: {message}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_upstream_413_is_request_too_large() {
+        // WHY (issue #71): a client that sees 502 or a plain 400 can resend the
+        // same oversized request. The native and translated routes have separate
+        // status mappers, so both are driven.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(413).set_body_string("too large"))
+            .mount(&server)
+            .await;
+        for (provider, entry, model) in [
+            (
+                "claude",
+                claude_custom_entry_with_base(&server.uri()),
+                "claude:sonnet",
+            ),
+            ("grok", grok_entry(&server.uri()), "grok:grok-4.6"),
+        ] {
+            let resp = call_anthropic_messages_handler(
+                state_with(HashMap::from([(provider.to_string(), entry)])),
+                &serde_json::json!({
+                    "model": model,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                })
+                .to_string(),
+            )
+            .await;
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{provider}: {v}");
+            assert_eq!(v["error"]["type"], "request_too_large", "{provider}: {v}");
         }
     }
 
