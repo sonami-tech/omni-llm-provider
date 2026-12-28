@@ -50,6 +50,11 @@ use tracing::debug;
 
 use crate::upstream::stream::{BlockDelta, BlockStart, StreamEvent};
 
+/// Serializes every test that reads or changes the Claude credential or OAuth
+/// refresh env, so an override one test sets is never observed by another.
+#[cfg(test)]
+static CLAUDE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Stateful converter from Anthropic typed [`StreamEvent`]s to the
 /// provider-agnostic [`CanonicalStreamEvent`] vocabulary.
 ///
@@ -1371,14 +1376,9 @@ mod tests {
     // Both the gate AND the env mutation are serialized by CREDS_ENV_LOCK so they
     // cannot race the live test (which also takes it) or each other.
 
-    use std::sync::Mutex as StdMutex;
+    use crate::CLAUDE_ENV_LOCK as CREDS_ENV_LOCK;
     use wiremock::matchers::{body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    /// Serializes every test that reads or mutates `CLAUDE_CREDENTIALS_PATH`
-    /// (the hermetic round-trip tests and the live `claude_send_*` test), so the
-    /// env override one test sets can never be observed by another mid-call.
-    static CREDS_ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
     /// RAII guard: writes a temp creds file, points `CLAUDE_CREDENTIALS_PATH` at
     /// it, and restores the prior env value + removes the file on drop. The token
@@ -1387,9 +1387,9 @@ mod tests {
     /// whole lifetime so the env mutation is not observed by a concurrent test.
     struct TempCreds {
         path: std::path::PathBuf,
-        /// Prior value as an OsString so a non-UTF-8 prior path is restored exactly
+        /// Prior values as OsStrings so a non-UTF-8 prior path is restored exactly
         /// (var() would treat it as absent and wrongly remove the var on drop).
-        prev: Option<std::ffi::OsString>,
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
     impl TempCreds {
@@ -1411,25 +1411,52 @@ mod tests {
                 std::process::id()
             ));
             std::fs::write(&path, body).expect("write temp claude creds");
-            let prev = std::env::var_os("CLAUDE_CREDENTIALS_PATH");
+            let mut creds = Self {
+                path: path.clone(),
+                prev: Vec::new(),
+            };
+            creds.set_env("CLAUDE_CREDENTIALS_PATH", path.as_os_str());
+            creds
+        }
+
+        /// Like `install`, with a refresh token and the token endpoint pointed at
+        /// a mock, so a forced refresh never reaches the real login or server.
+        fn install_refreshable(tag: &str, token_url: &str) -> Self {
+            let mut creds = Self::install(tag);
+            // `default_path` ignores a non-UTF-8 override and uses the real login.
+            assert_eq!(crate::credentials::Credentials::default_path(), creds.path);
+            std::fs::write(
+                &creds.path,
+                r#"{"claudeAiOauth":{"accessToken":"at-stale","refreshToken":"rt-old","expiresAt":3000000000000}}"#,
+            )
+            .expect("write refreshable claude creds");
+            creds.set_env("OMNI_CLAUDE_OAUTH_TOKEN_URL", token_url.as_ref());
+            creds.set_env("OMNI_CLAUDE_OAUTH_REFRESH", "1".as_ref());
+            creds
+        }
+
+        fn set_env(&mut self, key: &'static str, value: &std::ffi::OsStr) {
+            self.prev.push((key, std::env::var_os(key)));
             // SAFETY (edition 2024): single-threaded mutation while holding
             // CREDS_ENV_LOCK; no other thread reads the env concurrently.
             unsafe {
-                std::env::set_var("CLAUDE_CREDENTIALS_PATH", &path);
+                std::env::set_var(key, value);
             }
-            Self { path, prev }
         }
     }
 
     impl Drop for TempCreds {
         fn drop(&mut self) {
-            unsafe {
-                match &self.prev {
-                    Some(v) => std::env::set_var("CLAUDE_CREDENTIALS_PATH", v),
-                    None => std::env::remove_var("CLAUDE_CREDENTIALS_PATH"),
+            for (key, prev) in self.prev.drain(..) {
+                unsafe {
+                    match prev {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
                 }
             }
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(omni_common::credential_lock_path(&self.path));
         }
     }
 
@@ -2024,6 +2051,108 @@ mod tests {
             msg.contains("<redacted>"),
             "surfaced error must show the redaction marker: {msg}"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn retry_after_401_refresh_runs_past_the_transient_budget() {
+        // WHY (issue #70): a 401 on the last budgeted attempt refreshed the login
+        // and then reported "retry loop exhausted" without using it. Each send
+        // path has its own loop, so each one is driven. The last two rows pin
+        // that the extra pass adds no retry for transient errors.
+        use crate::credentials::Credentials;
+        use crate::fingerprint::RequestContext;
+        use crate::upstream::UpstreamClient;
+        use crate::upstream::errors::UpstreamError;
+
+        let _guard = CREDS_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let sequences: &[&[u16]] = &[
+            &[503, 503, 401, 200],
+            &[503, 503, 401, 401],
+            &[503, 503, 401, 503],
+            &[401, 503, 503],
+        ];
+        for sequence in sequences {
+            let token_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "at-fresh",
+                    "refresh_token": "rt-new",
+                    "expires_in": 28800
+                })))
+                .mount(&token_server)
+                .await;
+            let _creds = TempCreds::install_refreshable("retry-401", &token_server.uri());
+
+            let run = |route: &'static str| async move {
+                let server = MockServer::start().await;
+                for status in *sequence {
+                    Mock::given(method("POST"))
+                        .respond_with(
+                            ResponseTemplate::new(*status).set_body_raw("{}", "text/event-stream"),
+                        )
+                        .up_to_n_times(1)
+                        .mount(&server)
+                        .await;
+                }
+                let client =
+                    UpstreamClient::new_with_profile_and_base(default_profile(), server.uri())
+                        .expect("client against mock base");
+                let creds = Credentials {
+                    access_token: "at-stale".into(),
+                    expires_at_ms: None,
+                    subscription_type: None,
+                };
+                let ctx = RequestContext::new_reply();
+                let body = serde_json::json!({});
+                let result = match route {
+                    "json" => client
+                        .send_messages_json(&creds, &ctx, &body)
+                        .await
+                        .map(drop),
+                    "count_tokens" => client.count_tokens(&creds, &ctx, &body).await.map(drop),
+                    "stream" => client
+                        .send_messages_stream(&creds, &ctx, &body)
+                        .await
+                        .map(drop),
+                    _ => client
+                        .send_messages_stream_raw(&creds, &ctx, &body)
+                        .await
+                        .map(drop),
+                };
+                match (sequence.last(), result) {
+                    (Some(200), Ok(())) => {}
+                    (Some(want), Err(UpstreamError::Anthropic { status, .. }))
+                        if status == *want => {}
+                    (_, got) => panic!("{route} {sequence:?}: got {got:?}"),
+                }
+
+                let first_401 = sequence.iter().position(|s| *s == 401).unwrap();
+                let sent: Vec<String> = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.headers["authorization"].to_str().unwrap().to_string())
+                    .collect();
+                let want: Vec<&str> = (0..sequence.len())
+                    .map(|i| {
+                        if i <= first_401 {
+                            "Bearer at-stale"
+                        } else {
+                            "Bearer at-fresh"
+                        }
+                    })
+                    .collect();
+                assert_eq!(sent, want, "{route} {sequence:?}");
+            };
+            tokio::join!(run("json"), run("count_tokens"), run("stream"), run("raw"));
+            assert_eq!(
+                token_server.received_requests().await.unwrap().len(),
+                4,
+                "one refresh for each of the four requests: {sequence:?}"
+            );
+        }
     }
 
     #[test]

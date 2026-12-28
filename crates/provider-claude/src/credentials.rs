@@ -459,11 +459,9 @@ async fn disk_access_token_is_fresh(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        crate::CLAUDE_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }

@@ -786,6 +786,11 @@ use crate::fingerprint::{FingerprintProfile, RequestContext, build_headers, defa
 /// once after a fresh credentials.json re-read.
 const MAX_RETRIES: u32 = 2;
 
+/// One pass past the retry budget, so the retry after a 401 refresh still runs
+/// when the 401 arrives on the last budgeted attempt. Transient errors stop at
+/// `MAX_RETRIES` and never reach it.
+const LAST_ATTEMPT: u32 = MAX_RETRIES + 1;
+
 const DEFAULT_ANTHROPIC_BASE: &str = "https://api.anthropic.com";
 
 #[derive(Clone)]
@@ -896,7 +901,7 @@ impl UpstreamClient {
         let mut ctx_owned = ctx.clone();
         let mut refreshed_credentials = false;
 
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 0..=LAST_ATTEMPT {
             let body_bytes = self
                 .profile
                 .finalize_body_json(body, &ctx_owned)
@@ -963,7 +968,7 @@ impl UpstreamClient {
                 }
             }
         }
-        // Loop exits via return; this is unreachable.
+        // Unreachable: every error on `LAST_ATTEMPT` returns inside the loop.
         Err(UpstreamError::Decode("retry loop exhausted".into()))
     }
 
@@ -983,7 +988,7 @@ impl UpstreamClient {
         let mut ctx_owned = ctx.clone();
         let mut refreshed_credentials = false;
 
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 0..=LAST_ATTEMPT {
             let body_bytes = serde_json::to_vec(body)
                 .map_err(|e| UpstreamError::Decode(format!("count_tokens serialize: {e}")))?;
             let result = self
@@ -1095,7 +1100,7 @@ impl UpstreamClient {
         let mut ctx_owned = ctx.clone();
         let mut refreshed_credentials = false;
 
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 0..=LAST_ATTEMPT {
             let body_bytes = self
                 .profile
                 .finalize_body_json(body, &ctx_owned)
@@ -1175,7 +1180,7 @@ impl UpstreamClient {
         let mut ctx_owned = ctx.clone();
         let mut refreshed_credentials = false;
 
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 0..=LAST_ATTEMPT {
             let body_bytes = self
                 .profile
                 .finalize_body_json(body, &ctx_owned)
