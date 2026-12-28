@@ -714,13 +714,13 @@ pub async fn refresh_oauth_inplace(
             );
             return Ok(());
         }
-        return Err(GrokCredentialsError::Refresh(format!(
-            "HTTP {status}: {body_txt}"
-        )));
+        return Err(GrokCredentialsError::Refresh(
+            omni_common::oauth_failure_summary(status, &body_txt),
+        ));
     }
 
     let grant: GrokTokenGrant = serde_json::from_slice(&resp_bytes)
-        .map_err(|e| GrokCredentialsError::Refresh(format!("token response parse: {e}")))?;
+        .map_err(|e| GrokCredentialsError::Refresh(omni_common::oauth_parse_failure_summary(&e)))?;
     if grant.access_token.is_empty() {
         return Err(GrokCredentialsError::Refresh(
             "token response missing access_token".into(),
@@ -1505,5 +1505,54 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(c.api_key, "xai-never-refresh");
         assert_eq!(on_disk, r#"{"apiKey": "xai-never-refresh"}"#);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_error_omits_token_server_body() {
+        // WHY (issue #69): this error is logged and can reach the client, so a
+        // token that the server repeats must not be in it. The spent-token check
+        // still needs the raw body: here only the description shows it.
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const SECRET: &str = "rt-echoed-by-server";
+        let server = MockServer::start().await;
+        let respond = |status: u16, body: Value| {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .up_to_n_times(1)
+                .mount(&server)
+        };
+        let revoked = json!({
+            "error": "invalid_client",
+            "error_description": format!("Refresh token has been revoked: {SECRET}"),
+        });
+        let path = temp_credentials_path();
+        write_temp_creds(&path, &grok_cli_json("jwt-old", "2000-01-01T00:00:00Z"));
+
+        respond(400, revoked.clone()).await;
+        let err = refresh_oauth_inplace(&path, &server.uri())
+            .await
+            .expect_err("stale disk token must surface the failure")
+            .to_string();
+        assert!(!err.contains(SECRET), "{err}");
+        assert!(
+            err.contains("400") && err.contains("invalid_client"),
+            "{err}"
+        );
+
+        respond(200, json!(SECRET)).await;
+        let err = refresh_oauth_inplace(&path, &server.uri())
+            .await
+            .expect_err("malformed grant must fail")
+            .to_string();
+        assert!(!err.contains(SECRET), "{err}");
+        assert!(err.contains("token response parse"), "{err}");
+
+        write_temp_creds(&path, &grok_cli_json("jwt-peer", "2999-01-01T00:00:00Z"));
+        respond(400, revoked).await;
+        let recovered = refresh_oauth_inplace(&path, &server.uri()).await;
+        let _ = std::fs::remove_file(&path);
+        recovered.expect("a spent token with a fresh disk token is a peer win");
     }
 }

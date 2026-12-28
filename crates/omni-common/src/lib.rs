@@ -52,8 +52,9 @@ pub use http::{
 pub use oauth_refresh::{
     MAX_CREDENTIAL_RECOVERY_TURNS, NEAR_EXPIRY_SKEW_MS, NEAR_EXPIRY_SKEW_SECS,
     OAuthRefreshProvider, credential_lock_path, global_oauth_refresh_enabled,
-    looks_like_refresh_token_spent, oauth_refresh_enabled_for, oauth_refresh_policy_summary,
-    parse_bool_env, with_oauth_refresh_lock,
+    looks_like_refresh_token_spent, oauth_failure_summary, oauth_parse_failure_summary,
+    oauth_refresh_enabled_for, oauth_refresh_policy_summary, parse_bool_env,
+    with_oauth_refresh_lock,
 };
 pub use replacements::{Replacements, ReplacementsError};
 pub use responses::{

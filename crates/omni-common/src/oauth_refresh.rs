@@ -49,6 +49,53 @@ pub fn looks_like_refresh_token_spent(body: &str) -> bool {
         || b.contains("token_revoked")
 }
 
+/// OAuth error codes that are safe to log. The token server controls the body,
+/// so a value outside this list could be a secret.
+const KNOWN_OAUTH_ERROR_CODES: &[&str] = &[
+    // RFC 6749
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+    "access_denied",
+    "server_error",
+    "temporarily_unavailable",
+    // OpenAI
+    "refresh_token_expired",
+    "refresh_token_reused",
+    "refresh_token_invalidated",
+    "token_revoked",
+];
+
+/// Describe a failed token response without its body: the HTTP status plus the
+/// OAuth error code when it is a known one. Accepts `{"error": "<code>"}` and
+/// `{"error": {"code": "<code>"}}`.
+pub fn oauth_failure_summary(status: impl std::fmt::Display, body: &str) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.as_str().or_else(|| e.get("code")?.as_str()))
+        .and_then(|code| KNOWN_OAUTH_ERROR_CODES.iter().find(|known| **known == code));
+    match code {
+        Some(code) => format!("HTTP {status}: {code}"),
+        None => format!("HTTP {status}"),
+    }
+}
+
+/// Describe a token response parse failure by position only. The `Display` text
+/// of a serde type error quotes the value, which can be a token.
+pub fn oauth_parse_failure_summary(error: &serde_json::Error) -> String {
+    format!(
+        "token response parse: {:?} error at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
 /// Sibling lock path matching common CLI style: `auth.json` → `auth.json.lock`.
 pub fn credential_lock_path(cred_path: &Path) -> PathBuf {
     let mut name = cred_path
@@ -376,6 +423,28 @@ mod tests {
             r#"{"error":"invalid_grant","error_description":"Refresh token has been revoked"}"#
         ));
         assert!(!looks_like_refresh_token_spent("rate_limit_exceeded"));
+    }
+
+    #[test]
+    fn oauth_failure_summary_keeps_only_known_codes() {
+        // WHY (issue #69): the summary is logged and returned to clients, and
+        // the token server controls every byte of the body.
+        for (body, want) in [
+            (
+                r#"{"error":"invalid_grant","error_description":"rt-secret"}"#,
+                "HTTP 400: invalid_grant",
+            ),
+            (
+                r#"{"error":{"code":"refresh_token_reused","message":"rt-secret"}}"#,
+                "HTTP 400: refresh_token_reused",
+            ),
+            (r#"{"error":"rt_secret"}"#, "HTTP 400"),
+            (r#"{"error":{"code":"rt_secret"}}"#, "HTTP 400"),
+            ("invalid_grant rt-secret", "HTTP 400"),
+            ("", "HTTP 400"),
+        ] {
+            assert_eq!(oauth_failure_summary(400, body), want, "{body}");
+        }
     }
 
     #[tokio::test]
