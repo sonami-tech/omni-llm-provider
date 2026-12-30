@@ -177,5 +177,8 @@ golden tests. Catalog and defaults are defined in
 `crates/provider-claude/src/models.rs` and
 `crates/provider-claude/src/fingerprint.rs`.
 
+A 2026-12-29 recheck repeated the same eleven requests on Claude Code 2.1.358.
+All returned HTTP 200 and matched this pin, so the pin is unchanged.
+
 This pass did not repeat the isolated Omni live matrix. The CLI capture is
 the pin evidence. Tool, media, and cache behavior were not live-tested.

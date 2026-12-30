@@ -199,6 +199,9 @@ those CLI stream-shaping headers. Its `version`, `openai-beta`, and
 `x-codex-routing-hint` headers were absent. Those absences on a custom REST
 route do not prove a built-in WebSocket change.
 
+A 2026-12-29 recheck on Codex CLI 0.180.0 returned HTTP 200 with the same
+bundled catalog, priority order, and fixed headers, so the pin is unchanged.
+
 The separate 2026-11-07 isolated local probe used fake ChatGPT auth, a loopback
 custom provider, and blocked external proxy traffic. It recorded WebSocket
 upgrade requests, but deliberately returned HTTP 503 and did not complete

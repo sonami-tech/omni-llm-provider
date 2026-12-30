@@ -339,6 +339,25 @@ before the terminal SSE event. A secondary `grok-4.7` request without tools
 had no captured HTTP response; it is not counted as a successful inference.
 Grok keeps its 1.0.116 pin. No refresh capture was run.
 
+### 2026-12-29 rebaseline
+
+The clean-HOME general capture used grok-shell 1.0.122 (`6601fc1d2a9d`,
+stable). `GET /v1/models` on `cli-chat-proxy.grok.com` returned HTTP 200 with
+the same four ids in the same order: `grok-4.7`, `grok-4.7-build-fast`,
+`grok-4.6`, and `grok-4.5`. The no-`--model` request selected `grok-4.7`.
+The extract cap cut off part of the effort rows; the existing effort
+mappings stay.
+
+The main Responses POST returned HTTP 200 and the CLI exited 0. The extract
+ended before the terminal SSE event. Two secondary requests had no captured
+HTTP response: a `grok-4.7` turn summary without tools and a `grok-4.6`
+request with one tool. They are not counted as successful inferences. This is
+CLI evidence, not an Omni live smoke result.
+
+UA is `grok-shell/1.0.122 (linux; x86_64)` and client-version is `1.0.122`.
+The fixed headers, the header omissions, and the main body keys are the same
+as in the 2026-12-21 rebaseline. No refresh capture was run.
+
 ### Custom endpoint override
 
 `OMNI_GROK_BASE_URL` (and legacy `GROK_MODELS_BASE_URL`) switches to an
